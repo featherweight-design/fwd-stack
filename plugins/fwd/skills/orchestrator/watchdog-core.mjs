@@ -4,8 +4,13 @@
 
 // A PR held on purpose carries this label: it is not a lane that stopped.
 export const HOLD_LABEL = 'hold';
-export const held = (p) =>
-  (p.labels ?? []).some((l) => (l?.name ?? l).toLowerCase() === HOLD_LABEL);
+const hasLabel = (p, name) =>
+  (p.labels ?? []).some((l) => (l?.name ?? l).toLowerCase() === name);
+export const held = (p) => hasLabel(p, HOLD_LABEL);
+
+// Dependency-bot PRs (the `dependencies` label) land in bursts, so they share one quiet clock.
+export const DEPENDENCY_LABEL = 'dependencies';
+export const dependency = (p) => hasLabel(p, DEPENDENCY_LABEL);
 
 export function stalledPrs(prs, now, stallMinutes = 30) {
   return prs
@@ -17,6 +22,39 @@ export function stalledPrs(prs, now, stallMinutes = 30) {
     .filter((p) => p.quietMinutes >= stallMinutes)
     .sort((a, b) => b.quietMinutes - a.quietMinutes);
 }
+
+/**
+ * Collapses the open, non-draft, non-held dependency PRs into one synthetic PR: `numbers` lists
+ * them, `number` is the lowest (the ladder key), and `updatedAt` is the newest, so the group is
+ * quiet only once every member is. Other PRs pass through unchanged; no dependency PR, no change.
+ */
+export function groupDependencies(prs) {
+  const deps = prs.filter((p) => !p.isDraft && !held(p) && dependency(p));
+  if (!deps.length) return prs;
+  const numbers = deps.map((p) => p.number).sort((a, b) => a - b);
+  const newest = deps.reduce((a, b) =>
+    Date.parse(b.updatedAt) > Date.parse(a.updatedAt) ? b : a,
+  );
+  return [
+    ...prs.filter((p) => !deps.includes(p)),
+    {
+      ...newest,
+      number: numbers[0],
+      numbers,
+      title: `${numbers.length} dependency PRs`,
+    },
+  ];
+}
+
+/** stalledPrs with every dependency PR counted as one item, so a burst climbs the ladder once. */
+export const stalledGroups = (prs, now, stallMinutes = 30) =>
+  stalledPrs(groupDependencies(prs), now, stallMinutes);
+
+/** The report line for a stalled item: a dependency group is one line listing its numbers. */
+export const describeStalled = (p) =>
+  p.numbers
+    ? `  ${p.numbers.length} dependency PRs quiet, numbers ${p.numbers.map((n) => `#${n}`).join(' ')} (rung clock ${p.quietMinutes}m)`
+    : `  #${p.number} quiet ${p.quietMinutes}m (rung clock): ${p.title} (${p.headRefName})`;
 
 /** The open PRs held on purpose, the quietest first, so every report shows a hold left behind. */
 export function heldPrs(prs, now) {

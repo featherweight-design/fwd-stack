@@ -7,6 +7,7 @@ import {
   checksState,
   climb,
   describeRung,
+  describeStalled,
   FLAG_GRACE_MINUTES,
   FLAG_RUNG,
   describeEvent,
@@ -21,6 +22,7 @@ import {
   readSnap,
   settle,
   snapshots,
+  stalledGroups,
   stalledPrs,
   transitions,
   wakeClass,
@@ -80,6 +82,48 @@ test('a PR labelled hold is waiting on purpose, not stalled', () => {
       now,
     ).map((p) => p.number),
     [6],
+  );
+});
+
+test('dependency PRs are one stalled item, quiet only when the newest is', () => {
+  const dep = (n, at, extra = {}) => ({
+    ...pr(n, at),
+    labels: [{ name: 'dependencies' }],
+    ...extra,
+  });
+  const out = stalledGroups(
+    [
+      dep(12, '2026-10-27T19:00:00Z'),
+      dep(10, '2026-10-27T20:00:00Z'),
+      dep(11, '2026-10-27T19:30:00Z'),
+      pr(5, '2026-10-27T18:00:00Z'),
+      dep(13, '2026-10-27T10:00:00Z', { isDraft: true }),
+      dep(14, '2026-10-27T10:00:00Z', {
+        labels: [{ name: 'dependencies' }, { name: 'hold' }],
+      }),
+    ],
+    now,
+  );
+  assert.deepEqual(
+    out.map((p) => [p.number, p.quietMinutes]),
+    [
+      [5, 180],
+      [10, 60],
+    ],
+  );
+  assert.deepEqual(out[1].numbers, [10, 11, 12]);
+  assert.equal(
+    describeStalled(out[1]),
+    '  3 dependency PRs quiet, numbers #10 #11 #12 (rung clock 60m)',
+  );
+  assert.equal(out[0].numbers, undefined);
+  // One member touched 10 minutes ago keeps the whole group out of the list.
+  assert.deepEqual(
+    stalledGroups(
+      [dep(10, '2026-10-27T20:00:00Z'), dep(11, '2026-10-27T20:50:00Z')],
+      now,
+    ),
+    [],
   );
 });
 

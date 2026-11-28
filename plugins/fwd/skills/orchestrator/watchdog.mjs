@@ -16,8 +16,12 @@
 // table. Re-arm it after acting.
 // A foreground wait loop blocks the user's messages behind it; never run this in the foreground.
 //
+// PRs labelled `dependencies` share one quiet clock and print as one line, so a burst of them
+// wakes once, not once each.
+//
 // `--stall` is only the floor for entering the ladder: a value under 30 has no effect, and one
-// above 30 delays rung 1.
+// above 30 holds a PR out of the ladder until it has been quiet that long, so it lands on the
+// highest rung then due.
 //
 //   node watchdog.mjs [--repo owner/name] [--stall 30] [--heartbeat 150] [--interval 120]
 import { execFileSync } from 'node:child_process';
@@ -31,6 +35,7 @@ import {
   climb,
   describeEvent,
   describeRung,
+  describeStalled,
   heldPrs,
   lookupBatch,
   nextSnapshots,
@@ -39,7 +44,7 @@ import {
   readSnap,
   settle,
   snapshots,
-  stalledPrs,
+  stalledGroups,
   transitions,
   wakeClass,
 } from './watchdog-core.mjs';
@@ -145,9 +150,7 @@ const report = (kind, why, stalled = [], events = []) => {
   if (exiting) return; // one report per run
   const lines = [`watchdog [${kind}]: ${why}`, ...events.map(describeEvent)];
   for (const p of stalled) {
-    lines.push(
-      `  #${p.number} quiet ${p.quietMinutes}m (rung clock): ${p.title} (${p.headRefName})`,
-    );
+    lines.push(describeStalled(p));
     if (p.rung) lines.push(describeRung(p));
   }
   for (const p of heldPrs(lastPrs, Date.now()))
@@ -233,7 +236,7 @@ for (;;) {
       failed,
     );
     const { due: stalled, next: ladder } = climb(
-      stalledPrs(prs, Date.now(), stall),
+      stalledGroups(prs, Date.now(), stall),
       readLadder(seen.ladder),
       activityNumbers(events),
       Date.now(),
