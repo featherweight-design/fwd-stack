@@ -245,25 +245,210 @@ test('planBetterstack resolves monitors by name and heartbeats created in the sa
   assert.deepEqual(
     steps.map((s) => `${s.action} ${s.type}`),
     [
+      'create uptime monitor',
       'create heartbeat',
       'create status page',
       'create resource',
       'create resource',
     ],
   );
-  assert.equal(steps[1].request.body.resources, undefined);
-  assert.deepEqual(steps[2].request.body, {
+  assert.equal(steps[2].request.body.resources, undefined);
+  assert.deepEqual(steps[3].request.body, {
     public_name: 'Website',
     resource_type: 'Monitor',
     resource_id: '700',
   });
-  assert.deepEqual(steps[3].request.body.resource_id, {
+  assert.deepEqual(steps[4].request.body.resource_id, {
     $ref: 'betterstack-heartbeat:Acme nightly job',
   });
   assert.equal(
-    steps[3].request.path,
+    steps[4].request.path,
     '/api/v2/status-pages/{{betterstack-page:acme-status-example}}/resources',
   );
+});
+
+const uptimeSpec = {
+  uptime: [
+    {
+      name: 'Acme health',
+      url: 'https://acme.example.com/api/health',
+      expectedStatus: 200,
+    },
+  ],
+};
+const liveMonitor = (attributes) => ({
+  heartbeats: [],
+  statusPages: [],
+  monitors: [{ id: '55', type: 'monitor', attributes }],
+});
+
+test('planBetterstack creates an uptime monitor with a 3 minute default interval', () => {
+  const [s] = planBetterstack(uptimeSpec, {
+    heartbeats: [],
+    monitors: [],
+    statusPages: [],
+  });
+  assert.equal(s.action, 'create');
+  assert.equal(s.request.method, 'POST');
+  assert.equal(s.request.path, '/api/v2/monitors');
+  assert.deepEqual(s.request.body, {
+    pronounceable_name: 'Acme health',
+    url: 'https://acme.example.com/api/health',
+    check_frequency: 180,
+    monitor_type: 'expected_status_code',
+    expected_status_codes: [200],
+  });
+  const [plain] = planBetterstack(
+    { uptime: [{ name: 'A', url: 'https://acme.example.com', interval: 60 }] },
+    { heartbeats: [], monitors: [], statusPages: [] },
+  );
+  assert.equal(plain.request.body.monitor_type, 'status');
+  assert.equal(plain.request.body.expected_status_codes, undefined);
+  assert.equal(plain.request.body.check_frequency, 60);
+});
+
+test('planBetterstack leaves a matching uptime monitor alone and patches only what differs', () => {
+  const live = {
+    pronounceable_name: 'Acme health',
+    url: 'https://acme.example.com/api/health',
+    check_frequency: 180,
+    monitor_type: 'expected_status_code',
+    expected_status_codes: [200],
+    request_timeout: 15,
+  };
+  const [same] = planBetterstack(uptimeSpec, liveMonitor(live));
+  assert.equal(same.action, 'unchanged');
+  const [diff] = planBetterstack(
+    { uptime: [{ ...uptimeSpec.uptime[0], interval: 180 }] },
+    liveMonitor({ ...live, check_frequency: 60, expected_status_codes: [204] }),
+  );
+  assert.equal(diff.action, 'update');
+  assert.deepEqual(diff.changes, ['check_frequency', 'expected_status_codes']);
+  assert.equal(diff.request.method, 'PATCH');
+  assert.equal(diff.request.path, '/api/v2/monitors/55');
+  assert.deepEqual(diff.request.body, {
+    check_frequency: 180,
+    expected_status_codes: [200],
+  });
+});
+
+test('planBetterstack skips an uptime name the account holds twice and never deletes', () => {
+  const state = liveMonitor({ pronounceable_name: 'Acme health' });
+  state.monitors.push({
+    id: '56',
+    attributes: { pronounceable_name: 'Acme health' },
+  });
+  const steps = planBetterstack(uptimeSpec, state);
+  assert.equal(steps[0].action, 'skip');
+  assert.ok(steps.every((s) => s.request?.method !== 'DELETE'));
+});
+
+test('omitted interval and expectedStatus are not managed on update, and are defaulted on create', () => {
+  const live = {
+    pronounceable_name: 'Acme keyword',
+    url: 'https://acme.example.com',
+    check_frequency: 60,
+    monitor_type: 'keyword',
+  };
+  const spec = { uptime: [{ name: 'Acme keyword', url: live.url }] };
+  const [same] = planBetterstack(spec, liveMonitor(live));
+  assert.equal(same.action, 'unchanged');
+  const [moved] = planBetterstack(
+    { uptime: [{ ...spec.uptime[0], url: 'https://acme.example.com/x' }] },
+    liveMonitor(live),
+  );
+  assert.deepEqual(moved.request.body, { url: 'https://acme.example.com/x' });
+  const [made] = planBetterstack(spec, {
+    heartbeats: [],
+    monitors: [],
+    statusPages: [],
+  });
+  assert.equal(made.request.body.check_frequency, 180);
+  assert.equal(made.request.body.monitor_type, 'status');
+});
+
+test('expectedStatus compares as a sorted, de-duplicated set', () => {
+  const live = {
+    pronounceable_name: 'Acme health',
+    url: 'https://acme.example.com/api/health',
+    monitor_type: 'expected_status_code',
+    expected_status_codes: [200, 204],
+  };
+  const spec = (e) => ({
+    uptime: [{ name: 'Acme health', url: live.url, expectedStatus: e }],
+  });
+  const [s1] = planBetterstack(spec([204, 200, 200]), liveMonitor(live));
+  assert.equal(s1.action, 'unchanged');
+  const [s2] = planBetterstack(spec(200), liveMonitor(live));
+  assert.deepEqual(s2.changes, ['expected_status_codes']);
+});
+
+test('teamName rides on create only', () => {
+  const state = { heartbeats: [], monitors: [], statusPages: [] };
+  const u = { name: 'A', url: 'https://acme.example.com', teamName: 'Acme' };
+  const [made] = planBetterstack({ uptime: [u] }, state);
+  assert.equal(made.request.body.team_name, 'Acme');
+  const [same] = planBetterstack(
+    { uptime: [u] },
+    liveMonitor({
+      pronounceable_name: 'A',
+      url: u.url,
+      check_frequency: 180,
+      monitor_type: 'status',
+    }),
+  );
+  assert.equal(same.action, 'unchanged');
+  assert.ok(
+    validateSpec({ betterstack: { uptime: [{ ...u, teamName: ' ' }] } }).some(
+      (e) => /teamName must be a non-empty string/.test(e),
+    ),
+  );
+});
+
+test('a status page resource naming a skipped duplicate monitor reports the duplicate', () => {
+  const state = liveMonitor({ pronounceable_name: 'Acme health' });
+  state.monitors.push({
+    id: '56',
+    attributes: { pronounceable_name: 'Acme health' },
+  });
+  const steps = planBetterstack(
+    {
+      ...uptimeSpec,
+      statusPages: [
+        {
+          subdomain: 's',
+          resources: [{ public_name: 'Site', monitor: 'Acme health' }],
+        },
+      ],
+    },
+    state,
+  );
+  const r = steps.find((x) => x.type === 'resource');
+  assert.equal(r.action, 'skip');
+  assert.match(r.note, /share this name/);
+});
+
+test('validateSpec never throws on a malformed uptime section', () => {
+  for (const uptime of ['x', {}, [null, 'a', 3]])
+    assert.ok(validateSpec({ betterstack: { uptime } }).length > 0);
+  assert.deepEqual(validateSpec({ betterstack: { uptime: [] } }), []);
+});
+
+test('validateSpec checks uptime monitors', () => {
+  const errs = validateSpec({
+    betterstack: {
+      uptime: [
+        { name: 'a', url: 'acme.example.com', interval: 7 },
+        { name: 'b', url: 'https://acme.example.com', expectedStatus: [99] },
+        { name: 'b', url: 'https://acme.example.com', extra: 1 },
+      ],
+    },
+  });
+  assert.ok(errs.some((e) => /"a" needs a "url"/.test(e)));
+  assert.ok(errs.some((e) => /"a" interval must be one of/.test(e)));
+  assert.ok(errs.some((e) => /"b" expectedStatus/.test(e)));
+  assert.ok(errs.some((e) => /"b" twice/.test(e)));
+  assert.ok(errs.some((e) => /unknown field "extra"/.test(e)));
 });
 
 test('planBetterstack skips a resource whose monitor does not exist', () => {
@@ -399,7 +584,17 @@ function fakeVendors() {
       db.heartbeats.push(h);
       return json({ data: h }, 201);
     }
-    if (p === '/api/v2/monitors') return list(db.monitors);
+    if (p === '/api/v2/monitors') {
+      if (method === 'GET') return list(db.monitors);
+      const mo = { id: String(next++), type: 'monitor', attributes: body };
+      db.monitors.push(mo);
+      return json({ data: mo }, 201);
+    }
+    if ((m = p.match(/^\/api\/v2\/monitors\/(\d+)$/))) {
+      const mo = db.monitors.find((x) => x.id === m[1]);
+      Object.assign(mo.attributes, body);
+      return json({ data: mo });
+    }
     if (p === '/api/v2/status-pages') {
       if (method === 'GET') return list(db.pages);
       const pg = { id: String(next++), type: 'status_page', attributes: body };
