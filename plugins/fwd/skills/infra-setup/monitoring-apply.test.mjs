@@ -319,7 +319,7 @@ test('planBetterstack leaves a matching uptime monitor alone and patches only wh
   const [same] = planBetterstack(uptimeSpec, liveMonitor(live));
   assert.equal(same.action, 'unchanged');
   const [diff] = planBetterstack(
-    uptimeSpec,
+    { uptime: [{ ...uptimeSpec.uptime[0], interval: 180 }] },
     liveMonitor({ ...live, check_frequency: 60, expected_status_codes: [204] }),
   );
   assert.equal(diff.action, 'update');
