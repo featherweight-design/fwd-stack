@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  activityNumbers,
   checksState,
   climb,
   describeRung,
@@ -12,10 +13,13 @@ import {
   heldPrs,
   lookupBatch,
   MAX_LOOKUPS,
+  MAX_ERRORS,
   MAX_MISS,
   nextSnapshots,
   quietedNumbers,
   readLadder,
+  readSnap,
+  settle,
   snapshots,
   stalledPrs,
   transitions,
@@ -189,7 +193,10 @@ test('snapshots count reviews and comments and read the checks', () => {
       },
       { number: 10, title: 'y' },
     ]),
-    { 9: snap('success', 3, 'x'), 10: snap('none', 0, 'y') },
+    {
+      9: { ...snap('success', 3, 'x'), talkKnown: false },
+      10: { ...snap('none', 0, 'y'), talkKnown: false },
+    },
   );
 });
 
@@ -252,11 +259,12 @@ test('a gone PR that never resolves is dropped after five misses, five lookups a
   );
 });
 
-test('wakeClass: event, then quiet, then the timer alone', () => {
+test('wakeClass: quiet, then event, then the timer alone', () => {
   const ev = [{ number: 1, kind: 'merged' }];
   const st = [{ number: 2 }];
   const cases = [
-    [{ events: ev, stalled: st }, 'event'],
+    [{ events: ev, stalled: st }, 'quiet'], // a due rung is never hidden under event
+    [{ events: ev }, 'event'],
     [{ stalled: st }, 'quiet'],
     [{}, 'heartbeat'],
   ];
@@ -374,4 +382,121 @@ test('readLadder keeps good entries and starts over on damage', () => {
 test('the rung and its instruction are named for the orchestrator', () => {
   assert.match(describeRung({ rung: 1 }), /^ {4}rung 1: nudge: tell the lane/);
   assert.match(describeRung({ rung: 4 }), /flag for the user/);
+});
+
+test('readSnap treats a null or damaged snap as empty and keeps good entries', () => {
+  for (const bad of [undefined, null, 'x', 3, []]) {
+    assert.deepEqual(readSnap(bad), {});
+    // The calls the watchdog makes on it must not throw.
+    assert.deepEqual(lookupBatch(readSnap(bad), []), []);
+    assert.deepEqual(transitions(readSnap(bad), {}), []);
+  }
+  assert.deepEqual(readSnap({ 1: snap('success'), 2: null, 3: 'x' }), {
+    1: snap('success'),
+  });
+});
+
+test('settle: only a definite OPEN is a miss; a failed lookup is neither miss nor resolution', () => {
+  const { resolved, open } = settle(['1', '2', '3', '4'], {
+    1: 'MERGED',
+    2: 'CLOSED',
+    3: 'OPEN',
+  }); // 4: lookup failed
+  assert.deepEqual(resolved, { 1: 'merged', 2: 'closed' });
+  assert.deepEqual(open, ['3']);
+  // Five failed lookups in a row leave the snapshot untouched, so the merge still fires.
+  let snaps = { 4: snap('success') };
+  for (let i = 0; i < MAX_MISS + 1; i++) {
+    const s = settle(['4'], {});
+    snaps = nextSnapshots(snaps, {}, s.resolved, s.open, [], s.failed);
+  }
+  assert.equal(snaps[4].miss, undefined); // no miss was counted
+  const done = settle(['4'], { 4: 'MERGED' }).resolved;
+  assert.deepEqual(
+    transitions(snaps, {}, done).map((e) => e.kind),
+    ['merged'],
+  );
+});
+
+test('a lookup that always errors is dropped after MAX_ERRORS, and does not starve the rest', () => {
+  let snaps = { 4: snap('success') };
+  for (let i = 1; i < MAX_ERRORS; i++) {
+    snaps = nextSnapshots(snaps, {}, {}, [], [], ['4']);
+    assert.equal(snaps[4].err, i);
+  }
+  assert.deepEqual(nextSnapshots(snaps, {}, {}, [], [], ['4']), {});
+  // PRs with errors sort after fresh ones, so six failing PRs cannot hide a seventh.
+  const many = Object.fromEntries(
+    [1, 2, 3, 4, 5, 6].map((n) => [n, { ...snap('x'), err: 10 }]),
+  );
+  many[7] = snap('x');
+  assert.ok(lookupBatch(many, []).includes('7'));
+});
+
+test('a check flip alone does not restart the quiet clock; talk does', () => {
+  const evs = [
+    { number: 1, kind: 'checks-failed' },
+    { number: 2, kind: 'checks-passed' },
+    { number: 3, kind: 'new-talk' },
+    { number: 4, kind: 'merged' },
+  ];
+  assert.deepEqual(activityNumbers(evs), [3]);
+  // A flaky check flipping every hour keeps the ladder climbing to rung 1.
+  const was = { 1: entry(0, T0 - 60 * MIN, { since: T0 - 31 * MIN }) };
+  const hit = climb([quiet(1, 31)], was, activityNumbers(evs.slice(0, 1)), T0);
+  assert.deepEqual(
+    hit.due.map((p) => p.rung),
+    [1],
+  );
+});
+
+test('talk is skipped only on the poll where the login first resolves', () => {
+  const unknown = (talk) => ({ ...snap('success', talk), talkKnown: false });
+  // Unknown on both polls: all talk counts, so a new comment still raises an event.
+  assert.deepEqual(
+    transitions({ 1: unknown(2) }, { 1: unknown(3) }).map((e) => e.kind),
+    ['new-talk'],
+  );
+  // Unknown then known: not comparable, so no event.
+  assert.deepEqual(
+    transitions({ 1: unknown(2) }, { 1: snap('success', 3) }),
+    [],
+  );
+});
+
+test('a baseline taken without the login skips one talk compare', () => {
+  const p = {
+    number: 1,
+    title: 't',
+    reviews: [],
+    comments: [
+      { author: { login: 'me' } },
+      { author: { login: 'me' } },
+      { author: { login: 'other' } },
+    ],
+  };
+  const first = snapshots([p], null)[1]; // login lookup failed: talk 3, unknown
+  assert.equal(first.talkKnown, false);
+  const second = snapshots([p], 'me')[1]; // talk 1
+  assert.deepEqual(transitions({ 1: first }, { 1: second }), []);
+  // Once known, a real new comment is an event again.
+  const third = {
+    ...second,
+    talk: second.talk + 1,
+  };
+  assert.deepEqual(
+    transitions({ 1: second }, { 1: third }).map((e) => e.kind),
+    ['new-talk'],
+  );
+  // An old snapshot without the flag is read as known.
+  assert.equal(
+    transitions({ 1: snap('success', 1) }, { 1: snap('success', 2) }).length,
+    1,
+  );
+});
+
+test('climb: a due PR carries the rung-clock minutes, not the updatedAt age', () => {
+  const was = { 1: entry(0, T0 - 60 * MIN, { since: T0 - 31 * MIN }) };
+  const { due } = climb([quiet(1, 500)], was, [], T0);
+  assert.equal(due[0].quietMinutes, 31);
 });

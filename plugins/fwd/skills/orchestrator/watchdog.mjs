@@ -27,6 +27,7 @@ import { fileURLToPath } from 'node:url';
 
 import { pluginDataDir } from '../../lib/plugin-data.mjs';
 import {
+  activityNumbers,
   climb,
   describeEvent,
   describeRung,
@@ -35,6 +36,8 @@ import {
   nextSnapshots,
   quietedNumbers,
   readLadder,
+  readSnap,
+  settle,
   snapshots,
   stalledPrs,
   transitions,
@@ -143,7 +146,7 @@ const report = (kind, why, stalled = [], events = []) => {
   const lines = [`watchdog [${kind}]: ${why}`, ...events.map(describeEvent)];
   for (const p of stalled) {
     lines.push(
-      `  #${p.number} quiet ${p.quietMinutes}m: ${p.title} (${p.headRefName})`,
+      `  #${p.number} quiet ${p.quietMinutes}m (rung clock): ${p.title} (${p.headRefName})`,
     );
     if (p.rung) lines.push(describeRung(p));
   }
@@ -172,16 +175,17 @@ const seenFile = join(
 // from before the ladder; they are left alone and no longer read.
 const readSeen = () => {
   try {
-    return JSON.parse(readFileSync(seenFile, 'utf8'));
+    const raw = JSON.parse(readFileSync(seenFile, 'utf8'));
+    return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
   } catch {
     return {};
   }
 };
 
-// The PRs in `tried` left the open list: merged or closed. A failed or still-open lookup returns
-// nothing for that PR, and nextSnapshots counts the miss.
+// The PRs in `tried` left the open list: merged or closed. Only a definite OPEN answer counts a
+// miss; a failed lookup is retried next poll without using up the budget (see settle).
 const resolveGone = (tried) => {
-  const out = {};
+  const answers = {};
   for (const n of tried)
     try {
       const v = JSON.parse(
@@ -198,12 +202,11 @@ const resolveGone = (tried) => {
           { encoding: 'utf8', timeout: 30_000 },
         ),
       );
-      if (v.state === 'MERGED') out[n] = 'merged';
-      else if (v.state === 'CLOSED') out[n] = 'closed';
+      answers[n] = v.state;
     } catch {
       // retried next poll
     }
-  return out;
+  return settle(tried, answers);
 };
 
 const until = Date.now() + heartbeat * 60_000;
@@ -214,27 +217,29 @@ for (;;) {
     if (exiting) break;
     const seen = readSeen();
     const cur = snapshots(richPrs(), login());
-    const tried = lookupBatch(
-      seen.snap,
+    const prev = readSnap(seen.snap);
+    const looked = lookupBatch(
+      prev,
       prs.map((p) => p.number),
     );
-    const resolved = resolveGone(tried);
-    const events = transitions(seen.snap, cur, resolved);
+    const { resolved, open: tried, failed } = resolveGone(looked);
+    const events = transitions(prev, cur, resolved);
     const snap = nextSnapshots(
-      seen.snap,
+      prev,
       cur,
       resolved,
       tried,
       quietedNumbers(prs),
+      failed,
     );
     const { due: stalled, next: ladder } = climb(
       stalledPrs(prs, Date.now(), stall),
       readLadder(seen.ladder),
-      events.map((e) => e.number),
+      activityNumbers(events),
       Date.now(),
     );
     if (
-      JSON.stringify(snap) !== JSON.stringify(seen.snap) ||
+      JSON.stringify(snap) !== JSON.stringify(prev) ||
       JSON.stringify(ladder) !== JSON.stringify(seen.ladder ?? {})
     ) {
       mkdirSync(stateDir, { recursive: true });

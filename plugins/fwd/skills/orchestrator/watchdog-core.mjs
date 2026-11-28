@@ -76,6 +76,8 @@ export function snapshots(prs, me = null) {
           talk:
             (p.reviews ?? []).filter(fromOthers(me)).length +
             (p.comments ?? []).filter(fromOthers(me)).length,
+          // Without a login the count includes the user's own talk: not comparable later.
+          ...(me ? {} : { talkKnown: false }),
         },
       ]),
   );
@@ -85,7 +87,18 @@ export function snapshots(prs, me = null) {
 export const quietedNumbers = (prs) =>
   prs.filter((p) => p.isDraft || held(p)).map((p) => p.number);
 
+/** The snapshots from the state file, or {} when missing or damaged (a null `snap` included). */
+export function readSnap(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  return Object.fromEntries(
+    Object.entries(raw).filter(
+      ([, e]) => e && typeof e === 'object' && !Array.isArray(e),
+    ),
+  );
+}
+
 export const MAX_MISS = 5;
+export const MAX_ERRORS = 20;
 export const MAX_LOOKUPS = 5;
 
 /** The remembered PRs missing from the open list to look up this poll, the fewest misses first. */
@@ -93,7 +106,12 @@ export function lookupBatch(prev = {}, open = [], cap = MAX_LOOKUPS) {
   const isOpen = new Set(open.map(String));
   return Object.keys(prev)
     .filter((n) => !isOpen.has(n))
-    .sort((a, b) => (prev[a].miss ?? 0) - (prev[b].miss ?? 0))
+    .sort(
+      (a, b) =>
+        (prev[a].miss ?? 0) +
+        (prev[a].err ?? 0) -
+        ((prev[b].miss ?? 0) + (prev[b].err ?? 0)),
+    )
     .slice(0, cap);
 }
 
@@ -121,16 +139,49 @@ export function transitions(prev = {}, cur = {}, resolved = {}) {
         title: now.title,
         kind: now.checks === 'success' ? 'checks-passed' : 'checks-failed',
       });
-    if (now.talk > was.talk)
+    // A baseline taken before the login was known counted the user's own talk, so the one poll
+    // where the login first resolves is not comparable. Unknown on both sides: count all talk.
+    const loginJustResolved =
+      was.talkKnown === false && now.talkKnown !== false;
+    if (!loginJustResolved && now.talk > was.talk)
       events.push({ number, title: now.title, kind: 'new-talk' });
   }
   return events;
 }
 
 /**
+ * Sorts the `gh pr view` answers for the gone PRs (number to 'MERGED', 'CLOSED', 'OPEN', or
+ * undefined for a failed lookup). Only a definite OPEN is a miss. A failure is neither a miss nor
+ * a resolution: it is listed in `failed`, which nextSnapshots counts against a separate, larger
+ * error budget (MAX_ERRORS), so a transient error does not use up the miss budget but a lookup
+ * that never works is still dropped.
+ */
+export function settle(tried = [], answers = {}) {
+  const resolved = {};
+  const open = [];
+  const failed = [];
+  for (const n of tried) {
+    if (answers[n] === 'MERGED') resolved[n] = 'merged';
+    else if (answers[n] === 'CLOSED') resolved[n] = 'closed';
+    else if (answers[n] === 'OPEN') open.push(n);
+    else failed.push(n);
+  }
+  return { resolved, open, failed };
+}
+
+/**
+ * The PR numbers whose quiet clock restarts: new talk only, not a check-state flip alone. A check
+ * finishing does not move a PR's `updatedAt` (seen on a real PR: `updatedAt` matched the push, and
+ * the checks completed after it), so a flip alone leaves the ladder climbing.
+ */
+export const activityNumbers = (events = []) =>
+  events.filter((e) => e.kind === 'new-talk').map((e) => e.number);
+
+/**
  * The snapshots to store: the open PRs, plus those not seen this poll. A PR in `tried` (looked up
  * as gone) that came back unresolved gains a `miss`, and is dropped after MAX_MISS of them so a
- * lookup that never resolves is not retried forever. A PR in `quieted` (open, but now a draft
+ * lookup that never resolves is not retried forever. A PR in `failed` (the lookup itself errored)
+ * gains an `err` instead, and is dropped after MAX_ERRORS of them. A PR in `quieted` (open, but now a draft
  * or held) loses its snapshot, so its later merge or close raises no event.
  */
 export function nextSnapshots(
@@ -139,11 +190,15 @@ export function nextSnapshots(
   resolved = {},
   tried = [],
   quieted = [],
+  failed = [],
 ) {
   const out = {};
   for (const [n, was] of Object.entries(prev)) {
     if (cur[n] || resolved[n] || quieted.map(String).includes(n)) continue;
-    if (!tried.map(String).includes(n)) out[n] = was;
+    if (failed.map(String).includes(n)) {
+      if ((was.err ?? 0) + 1 < MAX_ERRORS)
+        out[n] = { ...was, err: (was.err ?? 0) + 1 };
+    } else if (!tried.map(String).includes(n)) out[n] = was;
     else if ((was.miss ?? 0) + 1 < MAX_MISS)
       out[n] = { ...was, miss: (was.miss ?? 0) + 1 };
   }
@@ -160,10 +215,13 @@ const WORDS = {
 export const describeEvent = (e) =>
   `  #${e.number} ${WORDS[e.kind]}: ${e.title}`;
 
-/** The class of a poll wake: event, then quiet, then the timer alone. Errors are reported directly. */
+/**
+ * The class of a poll wake: quiet (a rung is due, so its instruction is never hidden under
+ * another class), then event, then the timer alone. Errors are reported directly.
+ */
 export function wakeClass({ events = [], stalled = [] } = {}) {
-  if (events.length) return 'event';
-  return stalled.length ? 'quiet' : 'heartbeat';
+  if (stalled.length) return 'quiet';
+  return events.length ? 'event' : 'heartbeat';
 }
 
 // The escalation ladder for a PR that stays quiet. Each rung is a stage of the same stall, and the
@@ -219,7 +277,7 @@ export function readLadder(raw) {
  * rung reported, the `updatedAt` it was reported at, when that rung was reached, and (after an
  * event) when quiet is counted from. Returns `due`, the PRs reaching a new rung this poll (with
  * `rung` set), and `next`, the ladder to store. A moved `updatedAt` or a PR no longer stalled
- * starts over. A PR that raised an event (`reset` numbers) while its `updatedAt` stayed put
+ * starts over. A PR that raised an event (`reset` numbers, the PRs with new talk) while its `updatedAt` stayed put
  * counts its quiet from `now`, so old quiet time does not replay rungs 3 and 4. Rung 4 comes
  * only once rung 3 is FLAG_GRACE_MINUTES old and the PR is still quiet. A PR with no entry
  * reports at most rung 3, however old.
@@ -244,7 +302,7 @@ export function climb(stalled, ladder = {}, reset = [], now = Date.now()) {
     const graceOver = fresh && now - was.ts >= FLAG_GRACE_MINUTES * 60_000;
     const rung = prior >= 3 && graceOver ? FLAG_RUNG : Math.max(reached, prior);
     const ts = rung > prior || !fresh ? now : was.ts;
-    if (rung > prior) due.push({ ...p, rung });
+    if (rung > prior) due.push({ ...p, rung, quietMinutes: quietNow });
     if (rung > 0 || since !== undefined)
       next[p.number] = {
         rung,
