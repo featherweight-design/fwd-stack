@@ -292,10 +292,13 @@ nothing was watching.
   still quiet: `flag for the user`, so list it as a user item and a run-report line. The watchdog
   only prints; every message and decision is yours. Re-arm after acting: the rung is stored per PR,
   so the ladder continues rather than restarts, and any new activity on the PR (an update or an
-  event) starts it over. Held and draft PRs have no rung. PRs labelled `dependencies` count as one item with one clock (the newest
-  update among them), so a burst of dependency-bot PRs wakes once, printed as `N dependency PRs quiet, numbers ...`. `--stall` is only the
+  event) starts it over. Held and draft PRs have no rung. `--stall` is only the
   floor for entering the ladder: under 30 has no effect. Above 30, a PR does not enter the ladder until it has been quiet that
   long, and then it lands on the highest rung due (`--stall 90` prints rung 2 first, never rung 1).
+- **Dependency bursts wake once.** Open PRs labelled `dependencies` and authored by a bot (a human's
+  PR with the label is a normal PR) form one group with one quiet clock, the newest member's
+  update, and one ladder that survives members merging, closing, being held or drafted. A group
+  of two or more prints as `N dependency PRs quiet, numbers ...`; a lone member prints as itself.
 - **Lane messages are the primary wake.** The watchdog is the fallback: run
   `node "${CLAUDE_PLUGIN_ROOT}/skills/orchestrator/watchdog.mjs"` with the Bash tool's
   `run_in_background`. It polls GitHub at no model cost, and exits when a quiet PR reaches a rung of

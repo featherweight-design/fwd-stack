@@ -8,9 +8,15 @@ const hasLabel = (p, name) =>
   (p.labels ?? []).some((l) => (l?.name ?? l).toLowerCase() === name);
 export const held = (p) => hasLabel(p, HOLD_LABEL);
 
-// Dependency-bot PRs (the `dependencies` label) land in bursts, so they share one quiet clock.
+// Dependency-bot PRs (the `dependencies` label, bot author) land in bursts, so they share one
+// quiet clock and one ladder entry.
 export const DEPENDENCY_LABEL = 'dependencies';
-export const dependency = (p) => hasLabel(p, DEPENDENCY_LABEL);
+// The group's ladder key. A string, so it never collides with a PR number.
+export const GROUP_KEY = 'dependencies';
+const fromBot = (p) =>
+  p.author?.is_bot === true ||
+  (p.author?.login ?? '').toLowerCase().endsWith('[bot]');
+export const dependency = (p) => hasLabel(p, DEPENDENCY_LABEL) && fromBot(p);
 
 export function stalledPrs(prs, now, stallMinutes = 30) {
   return prs
@@ -24,9 +30,11 @@ export function stalledPrs(prs, now, stallMinutes = 30) {
 }
 
 /**
- * Collapses the open, non-draft, non-held dependency PRs into one synthetic PR: `numbers` lists
- * them, `number` is the lowest (the ladder key), and `updatedAt` is the newest, so the group is
- * quiet only once every member is. Other PRs pass through unchanged; no dependency PR, no change.
+ * Collapses the open, non-draft, non-held, bot-authored `dependencies` PRs into one item under the
+ * fixed GROUP_KEY, so its ladder survives members merging, closing, being held or drafted. It
+ * lists `numbers`, and its `updatedAt` is the newest member's, so it is quiet only once every
+ * member is. One member keeps its own title and branch; two or more are titled as a group. Other
+ * PRs pass through unchanged.
  */
 export function groupDependencies(prs) {
   const deps = prs.filter((p) => !p.isDraft && !held(p) && dependency(p));
@@ -39,22 +47,22 @@ export function groupDependencies(prs) {
     ...prs.filter((p) => !deps.includes(p)),
     {
       ...newest,
-      number: numbers[0],
+      number: GROUP_KEY,
       numbers,
-      title: `${numbers.length} dependency PRs`,
+      ...(numbers.length > 1 && { title: `${numbers.length} dependency PRs` }),
     },
   ];
 }
 
-/** stalledPrs with every dependency PR counted as one item, so a burst climbs the ladder once. */
+/** stalledPrs with the dependency PRs counted as one item, so a burst climbs the ladder once. */
 export const stalledGroups = (prs, now, stallMinutes = 30) =>
   stalledPrs(groupDependencies(prs), now, stallMinutes);
 
-/** The report line for a stalled item: a dependency group is one line listing its numbers. */
+/** The report line for a stalled item: a group of two or more is one line listing its numbers. */
 export const describeStalled = (p) =>
-  p.numbers
+  p.numbers?.length > 1
     ? `  ${p.numbers.length} dependency PRs quiet, numbers ${p.numbers.map((n) => `#${n}`).join(' ')} (rung clock ${p.quietMinutes}m)`
-    : `  #${p.number} quiet ${p.quietMinutes}m (rung clock): ${p.title} (${p.headRefName})`;
+    : `  #${p.numbers?.[0] ?? p.number} quiet ${p.quietMinutes}m (rung clock): ${p.title} (${p.headRefName})`;
 
 /** The open PRs held on purpose, the quietest first, so every report shows a hold left behind. */
 export function heldPrs(prs, now) {
@@ -315,7 +323,8 @@ export function readLadder(raw) {
  * rung reported, the `updatedAt` it was reported at, when that rung was reached, and (after an
  * event) when quiet is counted from. Returns `due`, the PRs reaching a new rung this poll (with
  * `rung` set), and `next`, the ladder to store. A moved `updatedAt` or a PR no longer stalled
- * starts over. A PR that raised an event (`reset` numbers, the PRs with new talk) while its `updatedAt` stayed put
+ * starts over (a group: only when `updatedAt` moves forward; it is keyed GROUP_KEY and resets when
+ * any member is in `reset`). A PR that raised an event (`reset` numbers, the PRs with new talk) while its `updatedAt` stayed put
  * counts its quiet from `now`, so old quiet time does not replay rungs 3 and 4. Rung 4 comes
  * only once rung 3 is FLAG_GRACE_MINUTES old and the PR is still quiet. A PR with no entry
  * reports at most rung 3, however old.
@@ -325,9 +334,15 @@ export function climb(stalled, ladder = {}, reset = [], now = Date.now()) {
   const next = {};
   for (const p of stalled) {
     const was = ladder[p.number];
-    const fresh = was?.at === p.updatedAt;
-    if (reset.includes(p.number)) {
-      next[p.number] = { rung: 0, at: p.updatedAt, ts: now, since: now };
+    // A group's `updatedAt` is the newest member's and can regress when that member leaves, so it
+    // starts over only when it moves forward (real new activity); a normal PR on any change.
+    const group = Array.isArray(p.numbers);
+    const fresh = group
+      ? was !== undefined && Date.parse(p.updatedAt) <= Date.parse(was.at)
+      : was?.at === p.updatedAt;
+    const at = group && fresh ? was.at : p.updatedAt;
+    if ((group ? p.numbers : [p.number]).some((n) => reset.includes(n))) {
+      next[p.number] = { rung: 0, at, ts: now, since: now };
       continue;
     }
     const prior = fresh ? was.rung : 0;
@@ -344,7 +359,7 @@ export function climb(stalled, ladder = {}, reset = [], now = Date.now()) {
     if (rung > 0 || since !== undefined)
       next[p.number] = {
         rung,
-        at: p.updatedAt,
+        at,
         ts,
         ...(since === undefined ? {} : { since }),
       };

@@ -74,7 +74,7 @@ const openPrs = () => {
         '--state',
         'open',
         '--json',
-        'number,title,updatedAt,isDraft,headRefName,labels',
+        'number,title,updatedAt,isDraft,headRefName,labels,author',
         '--limit',
         String(LIMIT),
         ...(repo ? ['--repo', repo] : []),
