@@ -395,23 +395,46 @@ const CREDENTIAL_TAILS = [
 // xargs or find placeholder), prose such as `fix(scope)` and anything with a space are not groups.
 const EXT_GROUP = /(^|[@+?*!])\(/;
 const BRACE_LIST = /\{[^{}]*,[^{}]*\}/;
-// Every word a brace list in `seg` expands to (`{a,b}x` is `ax` and `bx`), innermost list first, or
-// null when there are more than 64, which the caller reads as "may match anything". A jq filter such
-// as `{state,files:[.files[].path]}` is a brace list whose words name no login file; reading it as a
-// wildcard denied `gh pr view --jq '{...}'`.
+// A parameter expansion with a comma (`${VAR:-a,b}`) is not a list of words, so it stays "may match
+// anything" (the old conservative reading). A range (`{1..3}`, `{a..c}`, `{1..9..2}`) is expanded
+// below like a list.
+const PARAM_COMMA = /\$\{[^{}]*,[^{}]*\}/;
+const BRACE_RANGE = /\{(-?\d+|[A-Za-z])\.\.(-?\d+|[A-Za-z])(?:\.\.(-?\d+))?\}/;
+const BRACE_RANGE_ALL = new RegExp(BRACE_RANGE.source, 'g');
+// The words a range expands to, or null when it is mixed (`{1..c}`) or longer than 64.
+function rangeWords([, from, to, step]) {
+  const numeric = /\d/.test(from);
+  if (numeric !== /\d/.test(to)) return null;
+  const a = numeric ? Number(from) : from.charCodeAt(0);
+  const b = numeric ? Number(to) : to.charCodeAt(0);
+  const by = Math.abs(Number(step)) || 1;
+  if (Math.abs(b - a) / by + 1 > 64) return null;
+  const out = [];
+  for (let v = a; a <= b ? v <= b : v >= b; v += a <= b ? by : -by)
+    out.push(numeric ? String(v) : String.fromCharCode(v));
+  return out;
+}
+// Every word the brace lists and ranges in `seg` expand to (`{a,b}x` is `ax` and `bx`), or null when
+// there are more than 64 or a range cannot be read, which the caller reads as "may match anything".
+// A jq filter such as `{state,files:[.files[].path]}` is a brace list whose words name no login
+// file; reading it as a wildcard denied `gh pr view --jq '{...}'`.
 function braceWords(seg) {
   let words = [seg];
   for (let guard = 0; guard < 8; guard++) {
     const next = [];
     let expanded = false;
     for (const w of words) {
-      const m = w.match(BRACE_LIST);
+      const range = w.match(BRACE_RANGE);
+      const list = w.match(BRACE_LIST);
+      const m = range && (!list || range.index <= list.index) ? range : list;
       if (!m) {
         next.push(w);
         continue;
       }
       expanded = true;
-      for (const alt of m[0].slice(1, -1).split(','))
+      const alts = m === range ? rangeWords(m) : m[0].slice(1, -1).split(',');
+      if (alts === null) return null;
+      for (const alt of alts)
         next.push(w.slice(0, m.index) + alt + w.slice(m.index + m[0].length));
     }
     words = next;
@@ -423,7 +446,10 @@ function braceWords(seg) {
 function shellGlobMatch(seg, name) {
   if (seg === name) return true;
   if (!/\s/.test(seg) && EXT_GROUP.test(seg)) return true;
-  if (!/\s/.test(seg) && BRACE_LIST.test(seg)) {
+  if (!/\s/.test(seg) && PARAM_COMMA.test(seg)) return true;
+  if (!/\s/.test(seg) && (BRACE_LIST.test(seg) || BRACE_RANGE.test(seg))) {
+    // A segment that is only ranges (`{1..100}`) expands to digits or letters: no login name.
+    if (seg.replace(BRACE_RANGE_ALL, '') === '') return false;
     const words = braceWords(seg);
     return words === null || words.some((w) => shellGlobMatch(w, name));
   }
@@ -480,7 +506,7 @@ export function isCredentialFile(word, cwd = cwdNow) {
   if (literal || credentialProbe === null || probing) return true;
   const slash = raw.lastIndexOf('/');
   const dir = slash === -1 ? '.' : raw.slice(0, slash) || '/';
-  if (/[*?[{(]/.test(dir)) return true;
+  if (/[*?[{($]/.test(dir)) return true;
   probing = true;
   try {
     return credentialProbe(dir) !== false;

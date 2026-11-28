@@ -33,11 +33,11 @@ import {
   commentOnlyHunks,
   isCommentOnlyChange,
   isDoc,
+  dependencyPaths,
   isCopyPath,
-  isDependencyFieldsChange,
+  isDependencyOnly,
   isDocOnlyChange,
   isGenerated,
-  isLockfile,
   isHandoff,
   isVersionOnlyChange,
 } from './classify.mjs';
@@ -149,8 +149,6 @@ const files = gh(`repos/${repo}/pulls/${pr}/files`);
 // check needs the head file's text, to see a template literal opened above a hunk; when the API
 // cannot return it, the file stays runtime. These score as prose.
 const nonRuntime = new Set();
-// Lockfiles and manifests whose change is only dependency versions: the dependency class below.
-const dependencyOk = new Set();
 const headTextOf = (f) =>
   execFileSync(
     'gh',
@@ -167,24 +165,8 @@ const headTextOf = (f) =>
     },
   );
 for (const f of files) {
-  if (isLockfile(f.filename) && f.status === 'modified')
-    dependencyOk.add(f.filename);
   if (isVersionOnlyChange(f)) {
     nonRuntime.add(f.filename);
-    if (/(^|\/)package\.json$/.test(f.filename)) dependencyOk.add(f.filename);
-    continue;
-  }
-  if (
-    /(^|\/)package\.json$/.test(f.filename) &&
-    f.status === 'modified' &&
-    typeof f.patch === 'string'
-  ) {
-    try {
-      if (isDependencyFieldsChange(f, headTextOf(f)))
-        dependencyOk.add(f.filename);
-    } catch {
-      // No head text: the manifest cannot be shown to be dependency-only, so it stays by its path.
-    }
     continue;
   }
   if (!commentOnlyHunks(f.patch)) continue;
@@ -194,6 +176,10 @@ for (const f of files) {
     // No head text: the change cannot be shown to be comment-only, so it stays runtime.
   }
 }
+
+// The dependency class: manifests whose change is proven to be dependency versions, and their
+// lockfiles (classify.mjs, dependencyPaths).
+const dependencyOk = dependencyPaths(files, headTextOf);
 
 // ---- classification ---------------------------------------------------------
 const isTooling = (p) =>
@@ -253,8 +239,7 @@ const destructive = destructivePaths.length > 0;
 // (isDependencyFieldsChange). Such a path is not risky wherever it sits (`packages/db/package.json`):
 // the PR takes a Claude review and green CI, no risky checklist. A manifest that changes anything
 // else, or a source file beside it under a risky path, is read by its path as before.
-const dependencyOnly =
-  files.length > 0 && files.every((f) => dependencyOk.has(f.filename));
+const dependencyOnly = isDependencyOnly(files, dependencyOk);
 const riskyPaths = riskyPathsOf(
   files,
   new Set([...nonRuntime, ...dependencyOk]),

@@ -43,7 +43,10 @@ function holdsFile(cwd, matches) {
       }
       for (const e of entries) {
         if (--budget < 0) throw new Error('budget');
-        if (e.isFile() && matches(join(dir, e.name))) return true;
+        // A symlinked file counts: dotfile managers link a login file into place, and the glob
+        // would expand to it. The link is not followed.
+        if ((e.isFile() || e.isSymbolicLink()) && matches(join(dir, e.name)))
+          return true;
       }
       if (depth === 0) return false;
       for (const e of entries)

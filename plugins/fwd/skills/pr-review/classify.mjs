@@ -416,13 +416,14 @@ export function isVersionOnlyChange({ filename, status, patch }) {
 }
 
 // ---- copy and dependency classes ----------------------------------------------
-// A copy file is a path under a `copy/` directory (`src/lib/copy/credits.ts`). Copy wins over a
-// payments word in the path: the word names the page the copy is about, not code that moves money.
-// A route handler or an `api/` tree is code wherever it sits, so a folder named `copy` does not
-// make one copy.
-export const isCopyPath = (p) =>
-  /(^|\/)copy\//.test(p) &&
-  !/(^|\/)(app|pages)\/api\/|(^|\/)route\.[cm]?[jt]sx?$/.test(p);
+// A copy file is a path under `src/lib/copy/` (`src/lib/copy/credits.ts`). Copy wins over a payments
+// word in the path: the word names the page the copy is about, not code that moves money. The rule
+// is the prefix and nothing wider: a `copy/` folder nested under a risky directory
+// (`src/lib/auth/copy/`, `src/server/payments/copy/`) is read by its path and stays risky.
+export const isCopyPath = (p) => p.startsWith('src/lib/copy/');
+
+// A package manifest, by name.
+export const isManifest = (p) => /(^|\/)package\.json$/.test(p);
 
 // Lockfiles the gate knows (the same three isGenerated counts as machine-written).
 export const isLockfile = (p) =>
@@ -438,20 +439,42 @@ const DEPENDENCY_BLOCKS = new Set([
 ]);
 const TOP_KEY = /^(?: {2}|\t)"([^"]+)": *(.*)$/;
 const TOP_CLOSE = /^(?: {2}|\t)[}\]],?\s*$/;
-const DEPENDENCY_ENTRY = /^(?: {4}|\t\t)"[^"]+": *"[^"]*",?\s*$/;
+const DEPENDENCY_ENTRY = /^(?: {4}|\t\t)"([^"]+)": *"([^"]*)",?\s*$/;
 
-// A `package.json` change that only edits entries inside its dependency blocks: every added or
-// removed line is `"name": "version"` at the depth of a dependency entry, and the block the line
-// sits in is one of DEPENDENCY_BLOCKS. A hunk shows only a few lines of context, so the block a
-// hunk starts in is read from the head file, and each hunk is then followed line by line. Anything
-// else (a script, the name, exports, a block opened or closed by the change) returns false, and
-// the file stays classed by its path.
+// A value that is a version or a range: comparators of digits or x, joined by spaces, `||` or a
+// hyphen, with `^ ~ < > <= >= =` and a prerelease or build tail. `latest` is the one tag proven.
+// Everything else (`git+`, `file:`, `link:`, `npm:` aliases, URLs, `workspace:`, `catalog:`, other
+// tags) is not proven to be a version, and the file stays classed by its path.
+const COMPARATOR =
+  /^(?:[\^~]|[<>]=?|=)?v?(?:\d+|[xX*])(?:\.(?:\d+|[xX*])){0,2}(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+const OPERATOR_ONLY = /^(?:[\^~]|[<>]=?|=|-)$/;
+export function isVersionSpec(value) {
+  if (value === 'latest') return true;
+  return value
+    .trim()
+    .split(/\s*\|\|\s*/)
+    .every((part) => {
+      const tokens = part.split(/\s+/);
+      return (
+        part !== '' &&
+        tokens.some((t) => COMPARATOR.test(t)) &&
+        tokens.every((t) => COMPARATOR.test(t) || OPERATOR_ONLY.test(t))
+      );
+    });
+}
+
+// A `package.json` change that only edits the version of dependencies it already has: every added
+// or removed line is `"name": "version"` at the depth of a dependency entry, inside one of
+// DEPENDENCY_BLOCKS, with a version or range (isVersionSpec) as old and new value, and each name
+// removed in a block is added back in the same block. An added or removed dependency, a new block
+// and every other field return false, and the file stays classed by its path. A hunk shows only a
+// few lines of context, so the block a hunk starts in is read from the head file, and each hunk is
+// then followed line by line.
 export function isDependencyFieldsChange(
   { filename, status, patch },
   headText,
 ) {
-  if (!/(^|\/)package\.json$/.test(filename) || status !== 'modified')
-    return false;
+  if (!isManifest(filename) || status !== 'modified') return false;
   const hunks = parsePatch(patch);
   if (!hunks || typeof headText !== 'string') return false;
   const head = headText.split('\n');
@@ -467,19 +490,55 @@ export function isDependencyFieldsChange(
       }
       if (TOP_CLOSE.test(head[i])) break;
     }
+    const removed = new Map();
+    const added = new Map();
     for (const { kind, text } of lines) {
       const top = text.match(TOP_KEY);
       if (kind !== ' ') {
         changed++;
-        if (top || TOP_CLOSE.test(text)) return false;
-        if (!DEPENDENCY_ENTRY.test(text) || !DEPENDENCY_BLOCKS.has(block))
+        if (top || TOP_CLOSE.test(text) || !DEPENDENCY_BLOCKS.has(block))
           return false;
+        const entry = text.match(DEPENDENCY_ENTRY);
+        if (!entry || !isVersionSpec(entry[2])) return false;
+        const side = kind === '-' ? removed : added;
+        const key = `${block}\0${entry[1]}`;
+        if (side.has(key)) return false;
+        side.set(key, entry[2]);
       } else if (top) block = /^[{[]\s*$/.test(top[2]) ? top[1] : null;
       else if (TOP_CLOSE.test(text)) block = null;
     }
+    // A modified entry is on both sides; one on a single side is an added or removed dependency.
+    if (removed.size !== added.size) return false;
+    for (const key of removed.keys()) if (!added.has(key)) return false;
   }
   return changed > 0;
 }
+
+// The paths the gate counts as the dependency class: each modified manifest whose change
+// isDependencyFieldsChange proves (`headTextOf` returns its head text, or throws when it cannot),
+// and, only when at least one manifest is proven, the modified lockfiles beside it. A lockfile
+// alone proves nothing about what changed, and a manifest's own version bump is not a dependency
+// change, so neither earns the class: the path decides, as it always did.
+export function dependencyPaths(files, headTextOf) {
+  const proven = new Set();
+  for (const f of files) {
+    if (!isManifest(f.filename)) continue;
+    try {
+      if (isDependencyFieldsChange(f, headTextOf(f))) proven.add(f.filename);
+    } catch {
+      // No head text: the manifest cannot be shown to be dependency-only.
+    }
+  }
+  if (proven.size === 0) return proven;
+  for (const f of files)
+    if (isLockfile(f.filename) && f.status === 'modified')
+      proven.add(f.filename);
+  return proven;
+}
+
+// A dependency-only PR: every file is in `proven` (dependencyPaths).
+export const isDependencyOnly = (files, proven) =>
+  files.length > 0 && files.every((f) => proven.has(f.filename));
 
 // A PR is doc-only when every file is prose, handoff, or a change shown above to be non-runtime.
 // `nonRuntime` is the set of paths the gate proved so (it needs the API for the head file's text).
