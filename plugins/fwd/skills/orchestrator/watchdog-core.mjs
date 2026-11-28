@@ -98,6 +98,7 @@ export function readSnap(raw) {
 }
 
 export const MAX_MISS = 5;
+export const MAX_ERRORS = 20;
 export const MAX_LOOKUPS = 5;
 
 /** The remembered PRs missing from the open list to look up this poll, the fewest misses first. */
@@ -105,7 +106,12 @@ export function lookupBatch(prev = {}, open = [], cap = MAX_LOOKUPS) {
   const isOpen = new Set(open.map(String));
   return Object.keys(prev)
     .filter((n) => !isOpen.has(n))
-    .sort((a, b) => (prev[a].miss ?? 0) - (prev[b].miss ?? 0))
+    .sort(
+      (a, b) =>
+        (prev[a].miss ?? 0) +
+        (prev[a].err ?? 0) -
+        ((prev[b].miss ?? 0) + (prev[b].err ?? 0)),
+    )
     .slice(0, cap);
 }
 
@@ -133,12 +139,11 @@ export function transitions(prev = {}, cur = {}, resolved = {}) {
         title: now.title,
         kind: now.checks === 'success' ? 'checks-passed' : 'checks-failed',
       });
-    // A baseline taken before the login was known counted the user's own talk: skip one compare.
-    if (
-      was.talkKnown !== false &&
-      now.talkKnown !== false &&
-      now.talk > was.talk
-    )
+    // A baseline taken before the login was known counted the user's own talk, so the one poll
+    // where the login first resolves is not comparable. Unknown on both sides: count all talk.
+    const loginJustResolved =
+      was.talkKnown === false && now.talkKnown !== false;
+    if (!loginJustResolved && now.talk > was.talk)
       events.push({ number, title: now.title, kind: 'new-talk' });
   }
   return events;
@@ -146,28 +151,37 @@ export function transitions(prev = {}, cur = {}, resolved = {}) {
 
 /**
  * Sorts the `gh pr view` answers for the gone PRs (number to 'MERGED', 'CLOSED', 'OPEN', or
- * undefined for a failed lookup). Only a definite OPEN is a miss: a failure is neither a miss
- * nor a resolution, so the PR is looked up again without using up its budget.
+ * undefined for a failed lookup). Only a definite OPEN is a miss. A failure is neither a miss nor
+ * a resolution: it is listed in `failed`, which nextSnapshots counts against a separate, larger
+ * error budget (MAX_ERRORS), so a transient error does not use up the miss budget but a lookup
+ * that never works is still dropped.
  */
 export function settle(tried = [], answers = {}) {
   const resolved = {};
   const open = [];
+  const failed = [];
   for (const n of tried) {
     if (answers[n] === 'MERGED') resolved[n] = 'merged';
     else if (answers[n] === 'CLOSED') resolved[n] = 'closed';
     else if (answers[n] === 'OPEN') open.push(n);
+    else failed.push(n);
   }
-  return { resolved, open };
+  return { resolved, open, failed };
 }
 
-/** The PR numbers whose quiet clock restarts: new talk only, not a check-state flip alone. */
+/**
+ * The PR numbers whose quiet clock restarts: new talk only, not a check-state flip alone. A check
+ * finishing does not move a PR's `updatedAt` (seen on a real PR: `updatedAt` matched the push, and
+ * the checks completed after it), so a flip alone leaves the ladder climbing.
+ */
 export const activityNumbers = (events = []) =>
   events.filter((e) => e.kind === 'new-talk').map((e) => e.number);
 
 /**
  * The snapshots to store: the open PRs, plus those not seen this poll. A PR in `tried` (looked up
  * as gone) that came back unresolved gains a `miss`, and is dropped after MAX_MISS of them so a
- * lookup that never resolves is not retried forever. A PR in `quieted` (open, but now a draft
+ * lookup that never resolves is not retried forever. A PR in `failed` (the lookup itself errored)
+ * gains an `err` instead, and is dropped after MAX_ERRORS of them. A PR in `quieted` (open, but now a draft
  * or held) loses its snapshot, so its later merge or close raises no event.
  */
 export function nextSnapshots(
@@ -176,11 +190,15 @@ export function nextSnapshots(
   resolved = {},
   tried = [],
   quieted = [],
+  failed = [],
 ) {
   const out = {};
   for (const [n, was] of Object.entries(prev)) {
     if (cur[n] || resolved[n] || quieted.map(String).includes(n)) continue;
-    if (!tried.map(String).includes(n)) out[n] = was;
+    if (failed.map(String).includes(n)) {
+      if ((was.err ?? 0) + 1 < MAX_ERRORS)
+        out[n] = { ...was, err: (was.err ?? 0) + 1 };
+    } else if (!tried.map(String).includes(n)) out[n] = was;
     else if ((was.miss ?? 0) + 1 < MAX_MISS)
       out[n] = { ...was, miss: (was.miss ?? 0) + 1 };
   }

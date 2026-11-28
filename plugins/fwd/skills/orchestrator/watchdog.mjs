@@ -222,9 +222,16 @@ for (;;) {
       prev,
       prs.map((p) => p.number),
     );
-    const { resolved, open: tried } = resolveGone(looked);
+    const { resolved, open: tried, failed } = resolveGone(looked);
     const events = transitions(prev, cur, resolved);
-    const snap = nextSnapshots(prev, cur, resolved, tried, quietedNumbers(prs));
+    const snap = nextSnapshots(
+      prev,
+      cur,
+      resolved,
+      tried,
+      quietedNumbers(prs),
+      failed,
+    );
     const { due: stalled, next: ladder } = climb(
       stalledPrs(prs, Date.now(), stall),
       readLadder(seen.ladder),

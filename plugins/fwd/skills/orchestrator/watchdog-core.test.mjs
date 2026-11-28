@@ -13,6 +13,7 @@ import {
   heldPrs,
   lookupBatch,
   MAX_LOOKUPS,
+  MAX_ERRORS,
   MAX_MISS,
   nextSnapshots,
   quietedNumbers,
@@ -407,14 +408,29 @@ test('settle: only a definite OPEN is a miss; a failed lookup is neither miss no
   let snaps = { 4: snap('success') };
   for (let i = 0; i < MAX_MISS + 1; i++) {
     const s = settle(['4'], {});
-    snaps = nextSnapshots(snaps, {}, s.resolved, s.open);
+    snaps = nextSnapshots(snaps, {}, s.resolved, s.open, [], s.failed);
   }
-  assert.deepEqual(snaps, { 4: snap('success') });
+  assert.equal(snaps[4].miss, undefined); // no miss was counted
   const done = settle(['4'], { 4: 'MERGED' }).resolved;
   assert.deepEqual(
     transitions(snaps, {}, done).map((e) => e.kind),
     ['merged'],
   );
+});
+
+test('a lookup that always errors is dropped after MAX_ERRORS, and does not starve the rest', () => {
+  let snaps = { 4: snap('success') };
+  for (let i = 1; i < MAX_ERRORS; i++) {
+    snaps = nextSnapshots(snaps, {}, {}, [], [], ['4']);
+    assert.equal(snaps[4].err, i);
+  }
+  assert.deepEqual(nextSnapshots(snaps, {}, {}, [], [], ['4']), {});
+  // PRs with errors sort after fresh ones, so six failing PRs cannot hide a seventh.
+  const many = Object.fromEntries(
+    [1, 2, 3, 4, 5, 6].map((n) => [n, { ...snap('x'), err: 10 }]),
+  );
+  many[7] = snap('x');
+  assert.ok(lookupBatch(many, []).includes('7'));
 });
 
 test('a check flip alone does not restart the quiet clock; talk does', () => {
@@ -431,6 +447,20 @@ test('a check flip alone does not restart the quiet clock; talk does', () => {
   assert.deepEqual(
     hit.due.map((p) => p.rung),
     [1],
+  );
+});
+
+test('talk is skipped only on the poll where the login first resolves', () => {
+  const unknown = (talk) => ({ ...snap('success', talk), talkKnown: false });
+  // Unknown on both polls: all talk counts, so a new comment still raises an event.
+  assert.deepEqual(
+    transitions({ 1: unknown(2) }, { 1: unknown(3) }).map((e) => e.kind),
+    ['new-talk'],
+  );
+  // Unknown then known: not comparable, so no event.
+  assert.deepEqual(
+    transitions({ 1: unknown(2) }, { 1: snap('success', 3) }),
+    [],
   );
 });
 
