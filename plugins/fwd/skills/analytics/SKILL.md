@@ -74,7 +74,7 @@ free-tier limit is the budget (section 5).
 
 ## 3 · Privacy defaults
 
-- **Discard the client IP.** Turn GeoIP off in the SDK config and on every server capture.
+- **Discard the client IP.** Turn on the PostHog project's own discard-IP setting (Settings, Project, Privacy, IP data capture configuration); the browser SDK has no working option for it. On every server capture, disable GeoIP.
 - **No personal data in properties or identity.** No name, email, address, query text or typed
   input. Identify with the auth provider's opaque id, or with a keyed hash of it on the server
   side. A person with no account gets a keyed hash or a random id, never their secret.
@@ -126,7 +126,7 @@ writer, so a project does not build its own planner, script or workflow.
 - [ ] Create the PostHog project (US cloud) and set the public key and host as env vars. Production
       only.
 - [ ] Add the registry, `SEND_CAP` and `track` (section 1), with the guard test.
-- [ ] Add the SDK init with the privacy config (section 3): GeoIP off, replay off, `before_send`,
+- [ ] Add the SDK init with the privacy config (section 3): project discard-IP setting on, replay off, `before_send`,
       hostname gate.
 - [ ] Add the PostHog insights and dashboards to `.claude/fwd/monitoring.json` (section 4). Dry-run
       `monitoring-apply.mjs`, then apply once.
@@ -165,7 +165,6 @@ export async function initAnalytics(): Promise<void> {
   const { default: posthog } = await import('posthog-js');
   posthog.init(key, {
     api_host: process.env.NEXT_PUBLIC_POSTHOG_HOST,
-    ip: false, // discard the client IP
     disable_session_recording: true,
     person_profiles: 'identified_only',
     before_send: (event) => redactUrls(event), // strip tokens, queries, hashes
@@ -195,5 +194,5 @@ export function track<E extends keyof Events>(name: E, props: Events[E]): void {
 ```
 
 On the server, send captures with `$process_person_profile: false` and GeoIP disabled in the
-request, and give each call a timeout of a few seconds. The vendor project's own setting to discard
-client IP data should be on as well; confirm it in the project settings.
+request (`disableGeoip` in posthog-node), and give each call a timeout of a few seconds. The
+project's discard-IP setting is what drops the IP; confirm it is on.
