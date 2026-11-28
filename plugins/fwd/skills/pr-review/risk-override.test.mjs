@@ -9,6 +9,7 @@ import {
   modelRiskOf,
   hardRiskySignals,
   riskOverride,
+  riskyPathsOf,
 } from './risk-override.mjs';
 
 const body = (reason) =>
@@ -254,4 +255,27 @@ test('modelRiskOf names one category per path and ignores docs, tests and API ro
   assert.equal(modelRiskOf('docs/auth.md'), null);
   assert.equal(modelRiskOf('src/lib/billing/charge.test.ts'), null);
   assert.equal(modelRiskOf('src/app/api/things/route.ts'), null);
+});
+
+test('the copy class wins over a payments word in the path, and nested or real payments paths stay risky', () => {
+  const paths = (...names) =>
+    riskyPathsOf(names.map((filename) => ({ filename })));
+  for (const p of ['src/lib/copy/credits.ts', 'src/lib/copy/billing.ts'])
+    assert.deepEqual(paths(p), [], p);
+  for (const p of [
+    'src/lib/payments/charge.ts',
+    'src/lib/credits.ts',
+    'src/lib/billing/refund.ts',
+    'src/app/api/stripe/route.ts',
+    'src/app/api/copy/route.ts',
+    'src/lib/auth/copy/x.ts',
+    'src/server/payments/copy/refund.ts',
+    'src/lib/payments/copy/messages.ts',
+  ])
+    assert.deepEqual(paths(p), [p], p);
+  // A copy file beside a payments file leaves only the payments file.
+  assert.deepEqual(
+    paths('src/lib/copy/credits.ts', 'src/lib/payments/charge.ts'),
+    ['src/lib/payments/charge.ts'],
+  );
 });

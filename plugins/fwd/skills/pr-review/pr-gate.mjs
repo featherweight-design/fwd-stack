@@ -33,6 +33,9 @@ import {
   commentOnlyHunks,
   isCommentOnlyChange,
   isDoc,
+  dependencyPaths,
+  isCopyPath,
+  isDependencyOnly,
   isDocOnlyChange,
   isGenerated,
   isHandoff,
@@ -146,6 +149,21 @@ const files = gh(`repos/${repo}/pulls/${pr}/files`);
 // check needs the head file's text, to see a template literal opened above a hunk; when the API
 // cannot return it, the file stays runtime. These score as prose.
 const nonRuntime = new Set();
+const headTextOf = (f) =>
+  execFileSync(
+    'gh',
+    [
+      'api',
+      '-H',
+      'Accept: application/vnd.github.raw',
+      `repos/${prData.head.repo?.full_name ?? repo}/contents/${refPath(f.filename)}?ref=${prData.head.sha}`,
+    ],
+    {
+      encoding: 'utf8',
+      maxBuffer: 64 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    },
+  );
 for (const f of files) {
   if (isVersionOnlyChange(f)) {
     nonRuntime.add(f.filename);
@@ -153,28 +171,17 @@ for (const f of files) {
   }
   if (!commentOnlyHunks(f.patch)) continue;
   try {
-    const text = execFileSync(
-      'gh',
-      [
-        'api',
-        '-H',
-        'Accept: application/vnd.github.raw',
-        `repos/${prData.head.repo?.full_name ?? repo}/contents/${refPath(f.filename)}?ref=${prData.head.sha}`,
-      ],
-      {
-        encoding: 'utf8',
-        maxBuffer: 64 * 1024 * 1024,
-        stdio: ['ignore', 'pipe', 'ignore'],
-      },
-    );
-    if (isCommentOnlyChange(f, text)) nonRuntime.add(f.filename);
+    if (isCommentOnlyChange(f, headTextOf(f))) nonRuntime.add(f.filename);
   } catch {
     // No head text: the change cannot be shown to be comment-only, so it stays runtime.
   }
 }
 
+// The dependency class: manifests whose change is proven to be dependency versions, and their
+// lockfiles (classify.mjs, dependencyPaths).
+const dependencyOk = dependencyPaths(files, headTextOf);
+
 // ---- classification ---------------------------------------------------------
-const isCopyPath = (p) => p.startsWith('src/lib/copy/');
 const isTooling = (p) =>
   p.startsWith('scripts/') || /\.test\.\w+$/.test(p) || /probe/.test(p);
 
@@ -228,7 +235,15 @@ const destructive = destructivePaths.length > 0;
 // A path is not the rule: a display-only change to a credits file is not payments code. The PR body's
 // `## Risk: not risky` section, with a real reason, clears a path-risky PR, unless the diff carries a
 // hard-risky signal (risk-override.mjs, HARD_RISKY). Every declaration is printed, applied or not.
-const riskyPaths = riskyPathsOf(files, nonRuntime);
+// Dependency class: every file is a lockfile or a manifest whose change is only dependency versions
+// (isDependencyFieldsChange). Such a path is not risky wherever it sits (`packages/db/package.json`):
+// the PR takes a Claude review and green CI, no risky checklist. A manifest that changes anything
+// else, or a source file beside it under a risky path, is read by its path as before.
+const dependencyOnly = isDependencyOnly(files, dependencyOk);
+const riskyPaths = riskyPathsOf(
+  files,
+  new Set([...nonRuntime, ...dependencyOk]),
+);
 const pathRisky = destructive || riskyPaths.length > 0;
 const override = riskOverride(prData.body, { riskyPaths, destructive });
 const risky = pathRisky && !override.applied;
@@ -430,7 +445,7 @@ say(
     ? `RISKY: ${riskyPaths.slice(0, 4).join(', ') || 'destructive diff'}; /code-review ${claudeReviewed && door.codeReview ? 'recorded' : 'needed'}, checklist pass ${claudeReviewed && door.checklist ? 'recorded' : 'needed'}, \`## Copilot off\` ${door.declared ? 'present' : 'needed'}`
     : docOnly || noReview
       ? 'doc/test/script/copy-only: no review'
-      : `not risky${override.applied ? ` (declared under ${NOT_RISKY_TITLE})` : ''}: Claude review${claudeReviewed ? ' recorded' : claudePlaceholder ? ' heading is a placeholder, not a record' : ' needed'}`,
+      : `${dependencyOnly ? 'dependency-only PR' : 'not risky'}${override.applied ? ` (declared under ${NOT_RISKY_TITLE})` : ''}: Claude review${claudeReviewed ? ' recorded' : claudePlaceholder ? ' heading is a placeholder, not a record' : ' needed'}`,
 );
 // One line per declaration, applied or ignored, so the month-end report can count them.
 const clip = (t) => (t.length > 140 ? `${t.slice(0, 137)}...` : t);
@@ -454,7 +469,7 @@ say(
       ? 'doc, test, script or copy-only: no review needed'
       : risky
         ? 'risky PR: /code-review and checklist pass recorded, `## Copilot off` present'
-        : 'not risky: Claude review recorded'
+        : `${dependencyOnly ? 'dependency-only PR' : 'not risky'}: Claude review recorded`
     : risky
       ? `risky PR: missing ${door.missing.join('; ')}`
       : claudePlaceholder

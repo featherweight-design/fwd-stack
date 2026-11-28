@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -814,4 +814,118 @@ test('a recursive search over a folder that holds a stored login is refused, wha
     assert.match(run(call(cmd)), /"deny"/, cmd);
   assert.equal(run(call(`grep -rn key ${join(dir, 'src')}`)), '');
   assert.equal(run(call(`rg key ${join(dir, 'src')}`)), '');
+});
+
+test('a brace list that names no login file is not read as a wildcard', () => {
+  // The command a hook denied: the jq filter is a brace list, which read as "may match anything".
+  for (const cmd of [
+    "cd ~/Projects/some-app && gh pr view 873 --repo some-org/some-app --json state,mergeStateStatus,autoMergeRequest,files --jq '{state,mergeStateStatus,auto:(.autoMergeRequest!=null),files:[.files[].path]}'; node ~/.claude/fwd/skills/pr-review/pr-gate.mjs 873 --action merge 2>&1 | tail -8",
+    "gh pr view 873 --repo some-org/some-app --json state,files --jq '{state,files:[.files[].path]}'",
+    'echo {a,b}.txt',
+    // ranges that expand to no login name, a bare range included however long
+    'for i in {1..3}; do echo $i; done',
+    'for i in {1..100}; do echo $i; done',
+    'echo file{1..3}.txt',
+    'echo {a..c}',
+  ])
+    assert.equal(secretDecision(cmd), null, cmd);
+  // A brace list that does expand to a login file is still refused, nested lists included.
+  for (const cmd of [
+    'cat ~/.netrc{,}',
+    'cat ~/.aws/{credentials,x}',
+    'cat ~/{.aws,x}/credentials',
+    'cat ~/.claude/{a,{.credentials.json,b}}',
+    // a range that expands to a login name
+    'cat ~/.netr{a..z}',
+    'cat ~/.aws/{b..d}redentials',
+  ])
+    assert.match(secretDecision(cmd) ?? '', /stored login/, cmd);
+  // A parameter expansion with a comma is not a word list, so it may be anything.
+  assert.notEqual(secretDecision('cat ~/.aws/${VAR:-credentials,x}'), null);
+  assert.notEqual(secretDecision('cat ~/.aws/${VAR:-x,y}'), null);
+});
+
+test('a glob over a folder the probe finds free of login files is allowed; one that holds a login is not', () => {
+  const scratch = mkdtempSync(join(tmpdir(), 'scratch-'));
+  writeFileSync(join(scratch, 'a.json'), '{}');
+  writeFileSync(join(scratch, 'b.json'), '{}');
+  const login = mkdtempSync(join(tmpdir(), 'login-'));
+  writeFileSync(join(login, '.credentials.json'), '{}');
+  const call = (command, cwd) => ({
+    tool_name: 'Bash',
+    cwd,
+    tool_input: { command },
+  });
+  for (const cmd of [
+    `for f in ${scratch}/*.json; do echo $f; done`,
+    `grep -l foo ${scratch}/*.json`,
+    'grep -l foo *.json',
+    'for f in *.json; do wc -c $f; done',
+  ])
+    assert.equal(run(call(cmd, scratch)), '', cmd);
+  for (const cmd of [
+    `grep -l foo ${login}/*.json`,
+    `cat ${login}/.credentials.json`,
+    'for f in *.json; do echo $f; done',
+    'cat .cred*',
+  ])
+    assert.match(run(call(cmd, login)), /"deny"/, cmd);
+  // With no probe (a bare secretDecision call) a glob stays conservative.
+  assert.match(secretDecision('cat *.json') ?? '', /stored login/);
+});
+
+test('a command that writes does not get the clean-folder allowance', () => {
+  const clean = { hasCredentialFile: () => false, cwd: '/tmp/x' };
+  for (const cmd of [
+    'cp "$F" /tmp/s/a.json; cat /tmp/s/*.json',
+    'mv "$F" /tmp/s/a.json && cat /tmp/s/*.json',
+    'ln -s "$F" /tmp/s/a.json; cat /tmp/s/*.json',
+    'echo x | tee /tmp/s/a.json; cat /tmp/s/*.json',
+    'cat /tmp/s/*.json > /tmp/out.txt',
+  ])
+    assert.match(secretDecision(cmd, clean) ?? '', /stored login/, cmd);
+  // Read-only commands, and a redirect to /dev/null or a descriptor, keep it.
+  for (const cmd of [
+    'cat /tmp/s/*.json',
+    'grep -l foo /tmp/s/*.json 2>&1',
+    'grep -l foo /tmp/s/*.json 2>/dev/null',
+  ])
+    assert.equal(secretDecision(cmd, clean), null, cmd);
+});
+
+test('a brace list that spans a slash is judged word by word', () => {
+  assert.match(
+    secretDecision('cat ~/{.aws/credentials,x}') ?? '',
+    /stored login/,
+  );
+  assert.match(
+    secretDecision('cat ~/{x,.aws/credentials}') ?? '',
+    /stored login/,
+  );
+  assert.equal(secretDecision('cat ~/{notes/a,notes/b}'), null);
+});
+
+test('an unresolved $ in a glob folder stays conservative whatever the probe says', () => {
+  const clean = { hasCredentialFile: () => false, cwd: '/tmp/x' };
+  assert.match(
+    secretDecision('cat $SCRATCH/*.json', clean) ?? '',
+    /stored login/,
+  );
+  // The same probe allows a glob over a literal folder it calls clean.
+  assert.equal(secretDecision('grep -l foo /tmp/x/*.json', clean), null);
+});
+
+test('a login file that is a symlink still counts when a glob reads its folder', () => {
+  const real = mkdtempSync(join(tmpdir(), 'real-'));
+  writeFileSync(join(real, 'store'), '{}');
+  const linked = mkdtempSync(join(tmpdir(), 'linked-'));
+  writeFileSync(join(linked, 'a.json'), '{}');
+  symlinkSync(join(real, 'store'), join(linked, '.credentials.json'));
+  const call = (command) => ({
+    tool_name: 'Bash',
+    cwd: linked,
+    tool_input: { command },
+  });
+  for (const cmd of [`grep -l foo ${linked}/*.json`, 'cat *.json'])
+    assert.match(run(call(cmd), linked), /"deny"/, cmd);
 });

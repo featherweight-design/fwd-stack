@@ -390,13 +390,72 @@ const CREDENTIAL_TAILS = [
 // Bracket expressions (`[.]x`, `[!x]*`, `[^x]*`) count as any one character. There is no
 // names-only exception: a regex cannot tell every way dotfile globbing gets switched on, so a glob
 // stays able to match a dotfile wherever it appears, in a folder segment or a `for` word list too.
-// Brace lists (`{a,b}`, `{,}`) and extglob or zsh groups (`@(x)`, `+(x)`, `(x)`) cannot be
-// modelled by the regex below, so a segment that has one may match anything. A bare `{}` (an
-// xargs or find placeholder), prose such as `fix(scope)` and anything with a space are not groups.
-const WILD_GROUP = /\{[^}]*,[^}]*\}|(^|[@+?*!])\(/;
+// Brace lists are expanded (`{a,b}x` is `ax` and `bx`, `{a..c}` is `a`, `b`, `c`) and each word is
+// matched on its own, so a jq filter such as `{state,files}` names no login file. A list or range
+// that cannot be expanded (over 64 words, a mixed range) and a parameter expansion with a comma
+// (`${VAR:-a,b}`) may match anything, as do extglob or zsh groups (`@(x)`, `+(x)`, `(x)`). A bare
+// `{}` (an xargs or find placeholder), prose such as `fix(scope)` and anything with a space are
+// not groups.
+const EXT_GROUP = /(^|[@+?*!])\(/;
+const BRACE_LIST = /\{[^{}]*,[^{}]*\}/;
+// A parameter expansion with a comma (`${VAR:-a,b}`) is not a list of words, so it stays "may match
+// anything" (the old conservative reading). A range (`{1..3}`, `{a..c}`, `{1..9..2}`) is expanded
+// below like a list.
+const PARAM_COMMA = /\$\{[^{}]*,[^{}]*\}/;
+const BRACE_RANGE = /\{(-?\d+|[A-Za-z])\.\.(-?\d+|[A-Za-z])(?:\.\.(-?\d+))?\}/;
+const BRACE_RANGE_ALL = new RegExp(BRACE_RANGE.source, 'g');
+// The words a range expands to, or null when it is mixed (`{1..c}`) or longer than 64.
+function rangeWords([, from, to, step]) {
+  const numeric = /\d/.test(from);
+  if (numeric !== /\d/.test(to)) return null;
+  const a = numeric ? Number(from) : from.charCodeAt(0);
+  const b = numeric ? Number(to) : to.charCodeAt(0);
+  const by = Math.abs(Number(step)) || 1;
+  if (Math.abs(b - a) / by + 1 > 64) return null;
+  const out = [];
+  for (let v = a; a <= b ? v <= b : v >= b; v += a <= b ? by : -by)
+    out.push(numeric ? String(v) : String.fromCharCode(v));
+  return out;
+}
+// Every word the brace lists and ranges in `seg` expand to (`{a,b}x` is `ax` and `bx`), or null when
+// there are more than 64 or a range cannot be read, which the caller reads as "may match anything".
+// A jq filter such as `{state,files:[.files[].path]}` is a brace list whose words name no login
+// file; reading it as a wildcard denied `gh pr view --jq '{...}'`.
+function braceWords(seg) {
+  let words = [seg];
+  for (let guard = 0; guard < 8; guard++) {
+    const next = [];
+    let expanded = false;
+    for (const w of words) {
+      const range = w.match(BRACE_RANGE);
+      const list = w.match(BRACE_LIST);
+      const m = range && (!list || range.index <= list.index) ? range : list;
+      if (!m) {
+        next.push(w);
+        continue;
+      }
+      expanded = true;
+      const alts = m === range ? rangeWords(m) : m[0].slice(1, -1).split(',');
+      if (alts === null) return null;
+      for (const alt of alts)
+        next.push(w.slice(0, m.index) + alt + w.slice(m.index + m[0].length));
+    }
+    words = next;
+    if (words.length > 64) return null;
+    if (!expanded) return words;
+  }
+  return null;
+}
 function shellGlobMatch(seg, name) {
   if (seg === name) return true;
-  if (!/\s/.test(seg) && WILD_GROUP.test(seg)) return true;
+  if (!/\s/.test(seg) && EXT_GROUP.test(seg)) return true;
+  if (!/\s/.test(seg) && PARAM_COMMA.test(seg)) return true;
+  if (!/\s/.test(seg) && (BRACE_LIST.test(seg) || BRACE_RANGE.test(seg))) {
+    // A segment that is only ranges (`{1..100}`) expands to digits or letters: no login name.
+    if (seg.replace(BRACE_RANGE_ALL, '') === '') return false;
+    const words = braceWords(seg);
+    return words === null || words.some((w) => shellGlobMatch(w, name));
+  }
   if (!/[*?[]/.test(seg)) return false;
   const re = seg
     .replace(/\[[^\]]*\]/g, '?')
@@ -411,6 +470,7 @@ function shellGlobMatch(seg, name) {
 // sourced file, BASH_ENV, ENV, ZDOTDIR, --rcfile, eval of encoded text), so no gate on the command
 // can be complete. The cost is a false positive on a folder glob over a plain `config.json`.
 const folderMatch = shellGlobMatch;
+let probing = false; // inside the caller's probe, which calls isCredentialFile on literal names
 let cwdNow = null; // the caller's working directory, for a relative path
 let oldDir = null; // the directory before the last `cd`: `cd -`, `$OLDPWD`, `~-`
 const OLDPWD_WORD = /^(\$\{oldpwd\}|\$oldpwd|~-)(?=\/|$)/i;
@@ -421,6 +481,16 @@ export function isCredentialFile(word, cwd = cwdNow) {
     .replace(/^@/, '')
     .replace(/^--?[A-Za-z][\w-]*=/, '');
   raw = expandOld(raw);
+  // A brace list that spans a slash (`~/{.aws/credentials,x}`) would be cut apart by the split
+  // below. Each word it expands to is judged as a path of its own; a list that cannot be expanded
+  // is read as naming a login file.
+  if (
+    /\{[^{}/]*\/[^{}]*,[^{}]*\}|\{[^{}]*,[^{}]*\/[^{}]*\}/.test(raw) &&
+    !/\s/.test(raw)
+  ) {
+    const words = braceWords(raw);
+    return words === null || words.some((w) => isCredentialFile(w, cwd));
+  }
   // A relative name typed from inside the folder (`cat credentials` in ~/.aws) still names the file.
   if (cwd && !/^[/~$]/.test(raw)) raw = `${cwd}/${raw}`;
   const path = raw.toLowerCase();
@@ -432,7 +502,7 @@ export function isCredentialFile(word, cwd = cwdNow) {
       parts.pop();
     else parts.push(part);
   }
-  return CREDENTIAL_TAILS.some((tail) => {
+  const hits = CREDENTIAL_TAILS.filter((tail) => {
     if (parts.length < tail.length) return false;
     const end = parts.slice(-tail.length);
     const last = tail.length - 1;
@@ -440,6 +510,22 @@ export function isCredentialFile(word, cwd = cwdNow) {
       k === last ? shellGlobMatch(end[k], name) : folderMatch(end[k], name),
     );
   });
+  if (hits.length === 0) return false;
+  // A file named in full is a login file. A glob in the last segment is one only when the folder it
+  // reads could hold a login file, which the caller's probe of the disk answers: `*.json` in a
+  // scratch folder cannot expand to a stored login. Without a probe, a folder glob, an unresolved
+  // `$` or a folder the probe cannot judge, the glob stays conservative.
+  const literal = hits.some((tail) => parts.at(-1) === tail.at(-1));
+  if (literal || credentialProbe === null || probing) return true;
+  const slash = raw.lastIndexOf('/');
+  const dir = slash === -1 ? '.' : raw.slice(0, slash) || '/';
+  if (/[*?[{($]/.test(dir)) return true;
+  probing = true;
+  try {
+    return credentialProbe(dir) !== false;
+  } finally {
+    probing = false;
+  }
 }
 // Commands that look at a file without printing what is in it.
 const CREDENTIAL_SAFE = new Set([
@@ -1548,10 +1634,24 @@ function judge(command, depth = 0) {
 // false), or null when it cannot tell.
 // `options.hasCredentialFile(dir)` says the same for a stored login file, and `options.cwd` is
 // the folder a relative path is read from.
+const WRITER_WORD =
+  /(^|[\s;&|(`'"])(cp|mv|ln|install|rsync|tee|dd|touch|tar|unzip|eval|source|\.|sh|bash|zsh|exec|curl|wget|sed|perl|python3?|node|ruby)(\s|$)/;
+// A command that may create or change a file: a writer word, or a redirect other than to /dev/null
+// or a file descriptor.
+function writesFiles(command) {
+  const bare = command
+    .replace(/\d*>&\d+|\d*>>?\s*\/dev\/null/g, '')
+    .replace(/<\(/g, '(');
+  return WRITER_WORD.test(bare) || />/.test(bare);
+}
 export function secretDecision(command, options = {}) {
   if (typeof command !== 'string' || !command.trim()) return null;
   envProbe = options.hasEnvFile ?? null;
-  credentialProbe = options.hasCredentialFile ?? null;
+  // The probe reads the disk now, and a command that writes can change what a glob finds before it
+  // runs (`cp "$F" /tmp/s/a.json; cat /tmp/s/*.json`), so it is trusted for read-only commands only.
+  credentialProbe = writesFiles(command)
+    ? null
+    : (options.hasCredentialFile ?? null);
   cwdNow = options.cwd ?? null;
   dotglobSeen = dotglobOn(command);
   try {

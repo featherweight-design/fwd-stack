@@ -5,10 +5,17 @@ import assert from 'node:assert/strict';
 import {
   commentOnlyHunks,
   isCommentOnlyChange,
+  isCopyPath,
+  dependencyPaths,
+  isDependencyFieldsChange,
+  isDependencyOnly,
   isDoc,
   isDocOnly,
   isDocOnlyChange,
   isGenerated,
+  isLockfile,
+  isManifest,
+  isVersionSpec,
   isToolingConfig,
   isVersionOnlyChange,
   lineStates,
@@ -487,6 +494,367 @@ test('a carriage return, U+2028 or U+2029 in the patch or the head file is runti
   const patch = ['@@ -1,1 +1,2 @@', ' const a = 1;', '+// note'].join('\n');
   assert.equal(
     isCommentOnlyChange(mjs(patch), 'const a = 1;\n// note\rrun();\n'),
+    false,
+  );
+});
+
+test('a copy path is a file under src/lib/copy/, and a copy folder under a risky directory is not', () => {
+  for (const p of [
+    'src/lib/copy/credits.ts',
+    'src/lib/copy/index.ts',
+    'src/lib/copy/billing.ts',
+  ])
+    assert.equal(isCopyPath(p), true, p);
+  for (const p of [
+    'src/lib/payments/charge.ts',
+    'src/lib/credits.ts',
+    'src/lib/copyright.ts',
+    'src/lib/auth/copy/x.ts',
+    'src/server/payments/copy/refund.ts',
+    'src/lib/payments/copy/messages.ts',
+    'copy/en.json',
+    'src/app/api/copy/route.ts',
+  ])
+    assert.equal(isCopyPath(p), false, p);
+});
+
+test('a manifest is a package.json by name', () => {
+  for (const p of ['package.json', 'packages/db/package.json'])
+    assert.equal(isManifest(p), true, p);
+  for (const p of ['package.json.bak', 'src/package.ts', 'tsconfig.json'])
+    assert.equal(isManifest(p), false, p);
+});
+
+test('the lockfiles the gate knows are lockfiles', () => {
+  for (const p of [
+    'pnpm-lock.yaml',
+    'package-lock.json',
+    'yarn.lock',
+    'packages/db/pnpm-lock.yaml',
+  ])
+    assert.equal(isLockfile(p), true, p);
+  for (const p of ['package.json', 'src/lock.ts', 'yarn.lock.md'])
+    assert.equal(isLockfile(p), false, p);
+});
+
+// A package.json as the head file holds it. Lines 6 to 9 are `dependencies`, 10 to 12 `devDependencies`.
+const MANIFEST = [
+  '{',
+  '  "name": "x",',
+  '  "scripts": {',
+  '    "build": "tsc -p ."',
+  '  },',
+  '  "dependencies": {',
+  '    "a": "^1.1.0",',
+  '    "b": "^2.0.0"',
+  '  },',
+  '  "devDependencies": {',
+  '    "c": "^3.1.0"',
+  '  }',
+  '}',
+].join('\n');
+const manifestChange = (patch, extra = {}) => ({
+  filename: 'packages/db/package.json',
+  status: 'modified',
+  patch: patch.join('\n'),
+  ...extra,
+});
+
+test('a package.json change inside the dependency blocks is a dependency change', () => {
+  // The hunk starts in `scripts`, crosses into `dependencies`, and edits one entry.
+  assert.equal(
+    isDependencyFieldsChange(
+      manifestChange([
+        '@@ -4,7 +4,7 @@',
+        '     "build": "tsc -p ."',
+        '   },',
+        '   "dependencies": {',
+        '-    "a": "^1.0.0",',
+        '+    "a": "^1.1.0",',
+        '     "b": "^2.0.0"',
+        '   },',
+        '   "devDependencies": {',
+      ]),
+      MANIFEST,
+    ),
+    true,
+  );
+  // The hunk starts inside `devDependencies`, with no header in view: the head file says where.
+  assert.equal(
+    isDependencyFieldsChange(
+      manifestChange([
+        '@@ -11,3 +11,3 @@',
+        '-    "c": "^3.0.0"',
+        '+    "c": "^3.1.0"',
+        '   }',
+        ' }',
+      ]),
+      MANIFEST,
+    ),
+    true,
+  );
+});
+
+test('a package.json change to a script, the name or any other field stays runtime', () => {
+  assert.equal(
+    isDependencyFieldsChange(
+      manifestChange([
+        '@@ -2,5 +2,5 @@',
+        '   "name": "x",',
+        '   "scripts": {',
+        '-    "build": "tsc"',
+        '+    "build": "tsc -p ."',
+        '   },',
+        '   "dependencies": {',
+      ]),
+      MANIFEST,
+    ),
+    false,
+  );
+  // A script whose value reads like a version is still a script: the block decides.
+  assert.equal(
+    isDependencyFieldsChange(
+      manifestChange([
+        '@@ -3,3 +3,3 @@',
+        '   "scripts": {',
+        '-    "build": "1.0.0"',
+        '+    "build": "tsc -p ."',
+        '   },',
+      ]),
+      MANIFEST,
+    ),
+    false,
+  );
+  // A top-level line changed alongside a dependency edit.
+  assert.equal(
+    isDependencyFieldsChange(
+      manifestChange([
+        '@@ -2,6 +2,6 @@',
+        '-  "name": "y",',
+        '+  "name": "x",',
+        '   "scripts": {',
+        '     "build": "tsc -p ."',
+        '   },',
+        '   "dependencies": {',
+        '-    "a": "^1.0.0",',
+        '+    "a": "^1.1.0",',
+      ]),
+      MANIFEST,
+    ),
+    false,
+  );
+  // A block opened by the change is not an edit to an existing dependency entry.
+  assert.equal(
+    isDependencyFieldsChange(
+      manifestChange([
+        '@@ -9,1 +9,4 @@',
+        '   },',
+        '+  "devDependencies": {',
+        '+    "c": "^3.1.0"',
+        '+  }',
+      ]),
+      MANIFEST,
+    ),
+    false,
+  );
+});
+
+test('a dependency change needs a modified package.json, a patch and the head file', () => {
+  const edit = [
+    '@@ -7,2 +7,2 @@',
+    '-    "a": "^1.0.0",',
+    '+    "a": "^1.1.0",',
+    '     "b": "^2.0.0"',
+  ];
+  assert.equal(isDependencyFieldsChange(manifestChange(edit), MANIFEST), true);
+  assert.equal(isDependencyFieldsChange(manifestChange(edit)), false);
+  assert.equal(
+    isDependencyFieldsChange(
+      manifestChange(edit, { patch: undefined }),
+      MANIFEST,
+    ),
+    false,
+  );
+  assert.equal(
+    isDependencyFieldsChange(
+      manifestChange(edit, { status: 'added' }),
+      MANIFEST,
+    ),
+    false,
+  );
+  assert.equal(
+    isDependencyFieldsChange(
+      manifestChange(edit, { filename: 'packages/db/tsconfig.json' }),
+      MANIFEST,
+    ),
+    false,
+  );
+});
+
+test('a dependency value must be a version or range, old and new', () => {
+  for (const v of [
+    '1.2.3',
+    '^1.2.3',
+    '~1.2',
+    '>=1.0.0 <2.0.0',
+    '^17.0.0 || ^18.0.0',
+    '1.x',
+    '*',
+    'latest',
+    '1.0.0 - 2.0.0',
+    '1.2.3-beta.1',
+    '>= 1.2.3',
+  ])
+    assert.equal(isVersionSpec(v), true, v);
+  for (const v of [
+    '',
+    'next',
+    'beta',
+    'git+https://example.com/some/repo.git',
+    'file:../local',
+    'link:../local',
+    'npm:other@^1.0.0',
+    'https://example.com/pkg.tgz',
+    'workspace:*',
+    'catalog:',
+    'some/repo',
+    '^',
+    '^1.0.0 ||',
+  ])
+    assert.equal(isVersionSpec(v), false, v);
+});
+
+test('a dependency edit is proven only when the same name is on both sides with versions', () => {
+  const change = (...lines) =>
+    isDependencyFieldsChange(
+      manifestChange(['@@ -7,2 +7,2 @@', ...lines]),
+      MANIFEST,
+    );
+  const keep = '     "b": "^2.0.0"';
+  assert.equal(
+    change('-    "a": "^1.0.0",', '+    "a": "^1.1.0",', keep),
+    true,
+  );
+  // An added or removed dependency, or a rename to another name.
+  assert.equal(change('+    "z": "^1.0.0",', keep), false);
+  assert.equal(change('-    "a": "^1.0.0",', keep), false);
+  assert.equal(
+    change('-    "a": "^1.0.0",', '+    "z": "^1.0.0",', keep),
+    false,
+  );
+  // A value that is not a version or range, on the new side or the old.
+  for (const value of [
+    'git+https://example.com/some/repo.git',
+    'file:../local',
+    'link:../local',
+    'npm:other@^1.0.0',
+    'https://example.com/pkg.tgz',
+    'workspace:*',
+    'next',
+  ]) {
+    assert.equal(
+      change('-    "a": "^1.0.0",', `+    "a": "${value}",`, keep),
+      false,
+      value,
+    );
+    assert.equal(
+      change(`-    "a": "${value}",`, '+    "a": "^1.0.0",', keep),
+      false,
+      value,
+    );
+  }
+});
+
+test('a lockfile earns the dependency class only beside a proven manifest', () => {
+  const edit = manifestChange([
+    '@@ -7,2 +7,2 @@',
+    '-    "a": "^1.0.0",',
+    '+    "a": "^1.1.0",',
+    '     "b": "^2.0.0"',
+  ]);
+  const lock = { filename: 'packages/db/pnpm-lock.yaml', status: 'modified' };
+  const source = { filename: 'packages/db/src/query.ts', status: 'modified' };
+  const head = () => MANIFEST;
+  const proven = dependencyPaths([edit, lock], head);
+  assert.deepEqual([...proven].sort(), [edit.filename, lock.filename].sort());
+  assert.equal(isDependencyOnly([edit, lock], proven), true);
+  // A lockfile alone, or beside a manifest that is not proven, keeps its path.
+  assert.equal(dependencyPaths([lock], head).size, 0);
+  assert.equal(isDependencyOnly([lock], dependencyPaths([lock], head)), false);
+  assert.equal(dependencyPaths([lock], head).has(lock.filename), false);
+  assert.equal(
+    dependencyPaths(
+      [
+        manifestChange([
+          '@@ -2,1 +2,1 @@',
+          '-  "name": "y",',
+          '+  "name": "x",',
+        ]),
+        lock,
+      ],
+      head,
+    ).size,
+    0,
+  );
+  // The head text cannot be read: nothing is proven.
+  assert.equal(
+    dependencyPaths([edit, lock], () => {
+      throw new Error('no head');
+    }).size,
+    0,
+  );
+  // A source file beside the proven manifest keeps the PR out of the class.
+  assert.equal(
+    isDependencyOnly(
+      [edit, lock, source],
+      dependencyPaths([edit, lock, source], head),
+    ),
+    false,
+  );
+});
+
+test("a manifest's own version bump is not a dependency change", () => {
+  const bump = manifestChange([
+    '@@ -1,3 +1,3 @@',
+    ' {',
+    '-  "version": "1.0.0",',
+    '+  "version": "1.0.1",',
+    '   "name": "x",',
+  ]);
+  assert.equal(isVersionOnlyChange(bump), true);
+  assert.equal(isDependencyFieldsChange(bump, MANIFEST), false);
+  const proven = dependencyPaths([bump], () => MANIFEST);
+  assert.equal(proven.size, 0);
+  assert.equal(isDependencyOnly([bump], proven), false);
+});
+
+test('a lockfile joins the dependency class only in the manifest folder or above it', () => {
+  const edit = manifestChange(
+    [
+      '@@ -7,2 +7,2 @@',
+      '-    "a": "^1.0.0",',
+      '+    "a": "^1.1.0",',
+      '     "b": "^2.0.0"',
+    ],
+    { filename: 'apps/a/package.json' },
+  );
+  const lock = (filename) => ({ filename, status: 'modified' });
+  const covered = (lockPath) =>
+    dependencyPaths([edit, lock(lockPath)], () => MANIFEST).has(lockPath);
+  assert.equal(covered('apps/a/pnpm-lock.yaml'), true);
+  assert.equal(covered('pnpm-lock.yaml'), true);
+  // A sibling or unrelated folder's lockfile is not exempted by a manifest bump elsewhere.
+  assert.equal(covered('packages/auth/pnpm-lock.yaml'), false);
+  assert.equal(covered('apps/b/pnpm-lock.yaml'), false);
+  assert.equal(covered('apps/a/sub/pnpm-lock.yaml'), false);
+  assert.equal(
+    isDependencyOnly(
+      [edit, lock('packages/auth/pnpm-lock.yaml')],
+      dependencyPaths(
+        [edit, lock('packages/auth/pnpm-lock.yaml')],
+        () => MANIFEST,
+      ),
+    ),
     false,
   );
 });
