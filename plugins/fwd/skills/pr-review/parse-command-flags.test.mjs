@@ -231,6 +231,55 @@ test('graphql inside a shell wrapper is still read', () => {
   );
 });
 
+test('a variable command word before `api` reads as queue', () => {
+  for (const cmd of [
+    `$GH api graphql -f query='${DIRECT}'`,
+    `GH=gh; $GH api graphql -f query='${ENQUEUE}'`,
+    'echo hi && ${GH} api repos/o/r/pulls/1/merge -X PUT',
+  ]) {
+    assert.ok(mergeFlags(cmd).includes('queue'), cmd);
+  }
+  assert.deepEqual(mergeFlags('echo $HOME'), []);
+});
+
+test('flags and other expansion forms between a hidden command word and `api` still read as queue', () => {
+  const q = `-f query='${DIRECT}'`;
+  for (const cmd of [
+    `$GH -R o/r api graphql ${q}`,
+    `$GH -R=o/r api graphql ${q}`,
+    `$GH --repo o/r api graphql ${q}`,
+    `$GH --hostname github.com api graphql ${q}`,
+    `$GH --hostname=github.com api graphql ${q}`,
+    `"$GH" api graphql ${q}`,
+    `\${GH:-gh} api graphql ${q}`,
+    `$(command -v gh) api graphql ${q}`,
+    `$(command -v gh) -R o/r api graphql ${q}`,
+    `\`command -v gh\` api graphql ${q}`,
+    `GH=gh $GH api graphql ${q}`,
+    `sudo $GH api graphql ${q}`,
+    `timeout 30 $GH api graphql ${q}`,
+  ]) {
+    assert.ok(mergeFlags(cmd).includes('queue'), cmd);
+  }
+});
+
+test('a hidden command word does not turn the other api flags into queue', () => {
+  assert.deepEqual(mergeFlags('$GH api -X PUT repos/o/r/pulls/1/merge'), [
+    'queue',
+    'api',
+  ]);
+  assert.deepEqual(
+    mergeFlags(`$GH api https://api.github.com/graphql -f query='${DIRECT}'`),
+    ['queue', 'api'],
+  );
+});
+
+test('an expansion that is not the command word carries no flag', () => {
+  for (const cmd of ['echo $X api', 'echo -n $X api', '$GH pr view 1']) {
+    assert.deepEqual(mergeFlags(cmd), [], cmd);
+  }
+});
+
 test('flags from several forms in one line are reported once each', () => {
   assert.deepEqual(
     mergeFlags(`${M} 42 --auto && ${gql(ENQUEUE)} && ${gql(DIRECT)}`),

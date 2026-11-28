@@ -6,7 +6,7 @@
 //
 //   node away.mjs set <hours>   open a window from now
 //   node away.mjs clear         the user is back
-//   node away.mjs status        print the window, or "present"
+//   node away.mjs status        print the window, "present" or "unknown"
 import {
   mkdirSync,
   readFileSync,
@@ -89,6 +89,15 @@ export function clearAway(env = process.env) {
     rmSync(join(dir, 'away.json'), { force: true });
 }
 
+// What `status` prints, from the same read the gate uses: an unreadable window is not present.
+export function statusLine(env = process.env, now = Date.now()) {
+  const { state, until } = awayWindow(env, now);
+  if (state === 'away') return `away until ${new Date(until).toISOString()}`;
+  return state === 'unknown'
+    ? 'unknown (window unreadable; the merge gate treats it as away, lane rotation as present)'
+    : 'present';
+}
+
 if (isMain(import.meta.url)) {
   const [command, hours] = process.argv.slice(2);
   if (command === 'set') {
@@ -98,10 +107,7 @@ if (isMain(import.meta.url)) {
     clearAway();
     console.log('present');
   } else if (command === 'status') {
-    const { until } = awayWindow(); // agrees with the gate
-    console.log(
-      until ? `away until ${new Date(until).toISOString()}` : 'present',
-    );
+    console.log(statusLine());
   } else {
     console.error('usage: away.mjs set <hours> | clear | status');
     process.exit(1);
