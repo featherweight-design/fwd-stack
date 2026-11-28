@@ -343,6 +343,97 @@ test('planBetterstack skips an uptime name the account holds twice and never del
   assert.ok(steps.every((s) => s.request?.method !== 'DELETE'));
 });
 
+test('omitted interval and expectedStatus are not managed on update, and are defaulted on create', () => {
+  const live = {
+    pronounceable_name: 'Acme keyword',
+    url: 'https://acme.example.com',
+    check_frequency: 60,
+    monitor_type: 'keyword',
+  };
+  const spec = { uptime: [{ name: 'Acme keyword', url: live.url }] };
+  const [same] = planBetterstack(spec, liveMonitor(live));
+  assert.equal(same.action, 'unchanged');
+  const [moved] = planBetterstack(
+    { uptime: [{ ...spec.uptime[0], url: 'https://acme.example.com/x' }] },
+    liveMonitor(live),
+  );
+  assert.deepEqual(moved.request.body, { url: 'https://acme.example.com/x' });
+  const [made] = planBetterstack(spec, {
+    heartbeats: [],
+    monitors: [],
+    statusPages: [],
+  });
+  assert.equal(made.request.body.check_frequency, 180);
+  assert.equal(made.request.body.monitor_type, 'status');
+});
+
+test('expectedStatus compares as a sorted, de-duplicated set', () => {
+  const live = {
+    pronounceable_name: 'Acme health',
+    url: 'https://acme.example.com/api/health',
+    monitor_type: 'expected_status_code',
+    expected_status_codes: [200, 204],
+  };
+  const spec = (e) => ({
+    uptime: [{ name: 'Acme health', url: live.url, expectedStatus: e }],
+  });
+  const [s1] = planBetterstack(spec([204, 200, 200]), liveMonitor(live));
+  assert.equal(s1.action, 'unchanged');
+  const [s2] = planBetterstack(spec(200), liveMonitor(live));
+  assert.deepEqual(s2.changes, ['expected_status_codes']);
+});
+
+test('teamName rides on create only', () => {
+  const state = { heartbeats: [], monitors: [], statusPages: [] };
+  const u = { name: 'A', url: 'https://acme.example.com', teamName: 'Acme' };
+  const [made] = planBetterstack({ uptime: [u] }, state);
+  assert.equal(made.request.body.team_name, 'Acme');
+  const [same] = planBetterstack(
+    { uptime: [u] },
+    liveMonitor({
+      pronounceable_name: 'A',
+      url: u.url,
+      check_frequency: 180,
+      monitor_type: 'status',
+    }),
+  );
+  assert.equal(same.action, 'unchanged');
+  assert.ok(
+    validateSpec({ betterstack: { uptime: [{ ...u, teamName: ' ' }] } }).some(
+      (e) => /teamName must be a non-empty string/.test(e),
+    ),
+  );
+});
+
+test('a status page resource naming a skipped duplicate monitor reports the duplicate', () => {
+  const state = liveMonitor({ pronounceable_name: 'Acme health' });
+  state.monitors.push({
+    id: '56',
+    attributes: { pronounceable_name: 'Acme health' },
+  });
+  const steps = planBetterstack(
+    {
+      ...uptimeSpec,
+      statusPages: [
+        {
+          subdomain: 's',
+          resources: [{ public_name: 'Site', monitor: 'Acme health' }],
+        },
+      ],
+    },
+    state,
+  );
+  const r = steps.find((x) => x.type === 'resource');
+  assert.equal(r.action, 'skip');
+  assert.match(r.note, /share this name/);
+});
+
+test('validateSpec never throws on a malformed uptime section', () => {
+  for (const uptime of ['x', {}, [null, 'a', 3]])
+    assert.ok(validateSpec({ betterstack: { uptime } }).length > 0);
+  assert.deepEqual(validateSpec({ betterstack: { uptime: [] } }), []);
+});
+
 test('validateSpec checks uptime monitors', () => {
   const errs = validateSpec({
     betterstack: {

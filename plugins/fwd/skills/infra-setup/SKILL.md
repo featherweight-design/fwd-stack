@@ -147,7 +147,7 @@ Sentry dashboards, PostHog insights and dashboards, and Better Stack uptime moni
 - [ ] **The owner creates the tokens (owner)** and keeps them in `~/.config/fwd/monitoring.env` (outside every repo; `--env-file` names another file). The tool reads only these variables, and prints none of them:
   - `FWD_SENTRY_TOKEN`: a Sentry auth token with `org:read` (the dashboard endpoints accept `org:read`, `org:write` or `org:admin`; use `org:write` if a write is refused).
   - `FWD_POSTHOG_KEY`: a PostHog personal API key scoped to the project, with `insight:read`, `insight:write`, `dashboard:read` and `dashboard:write`.
-  - `FWD_BETTERSTACK_TOKEN`: a Better Stack team-scoped Incidents (Uptime) API token, or a global API token (then heartbeats need `team_name` in the spec; uptime monitors do not support it yet, so use a team-scoped token).
+  - `FWD_BETTERSTACK_TOKEN`: a Better Stack team-scoped Incidents (Uptime) API token, or a global API token (then heartbeats need `team_name` and uptime monitors need `teamName` in the spec).
 
   In a dry run a vendor without its token is skipped with a note. `--apply` refuses to start until every vendor it would touch has one. _Why:_ the tokens can edit live monitoring, so they stay with the owner and out of every file an agent writes.
 

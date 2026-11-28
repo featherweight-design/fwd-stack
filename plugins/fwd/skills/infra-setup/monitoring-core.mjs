@@ -201,28 +201,42 @@ export function validateSpec(spec) {
     names(posthog.dashboards, 'name', 'posthog.dashboards');
   }
   if (betterstack) {
-    names(betterstack.uptime, 'name', 'betterstack.uptime');
-    for (const u of betterstack.uptime ?? []) {
-      const w = `betterstack uptime monitor "${u.name}"`;
-      if (typeof u.url !== 'string' || !/^https?:\/\/\S+$/.test(u.url))
-        errs.push(`${w} needs a "url" starting with http:// or https://`);
-      if (u.interval !== undefined && !UPTIME_INTERVALS.includes(u.interval))
-        errs.push(
-          `${w} interval must be one of ${UPTIME_INTERVALS.join(', ')} (seconds)`,
-        );
-      if (u.expectedStatus !== undefined) {
-        const codes = [].concat(u.expectedStatus);
+    if (betterstack.uptime !== undefined && !Array.isArray(betterstack.uptime))
+      errs.push('betterstack.uptime must be an array');
+    else {
+      for (const [i, u] of (betterstack.uptime ?? []).entries())
+        if (!isObj(u)) errs.push(`betterstack.uptime[${i}] must be an object`);
+      const entries = (betterstack.uptime ?? []).filter(isObj);
+      names(entries, 'name', 'betterstack.uptime');
+      for (const u of entries) {
+        const w = `betterstack uptime monitor "${u.name}"`;
+        if (typeof u.url !== 'string' || !/^https?:\/\/\S+$/.test(u.url))
+          errs.push(`${w} needs a "url" starting with http:// or https://`);
+        if (u.interval !== undefined && !UPTIME_INTERVALS.includes(u.interval))
+          errs.push(
+            `${w} interval must be one of ${UPTIME_INTERVALS.join(', ')} (seconds)`,
+          );
+        if (u.expectedStatus !== undefined) {
+          const codes = [].concat(u.expectedStatus);
+          if (
+            !codes.length ||
+            !codes.every((c) => Number.isInteger(c) && c >= 100 && c <= 599)
+          )
+            errs.push(
+              `${w} expectedStatus must be status codes from 100 to 599`,
+            );
+        }
+        if (u.paused !== undefined && typeof u.paused !== 'boolean')
+          errs.push(`${w} paused must be true or false`);
         if (
-          !codes.length ||
-          !codes.every((c) => Number.isInteger(c) && c >= 100 && c <= 599)
+          u.teamName !== undefined &&
+          (typeof u.teamName !== 'string' || !u.teamName.trim())
         )
-          errs.push(`${w} expectedStatus must be status codes from 100 to 599`);
+          errs.push(`${w} teamName must be a non-empty string`);
+        for (const k of Object.keys(u))
+          if (!UPTIME_KEYS.includes(k))
+            errs.push(`${w} has an unknown field "${k}"`);
       }
-      if (u.paused !== undefined && typeof u.paused !== 'boolean')
-        errs.push(`${w} paused must be true or false`);
-      for (const k of Object.keys(u))
-        if (!UPTIME_KEYS.includes(k))
-          errs.push(`${w} has an unknown field "${k}"`);
     }
     names(betterstack.heartbeats, 'name', 'betterstack.heartbeats');
     names(betterstack.statusPages, 'subdomain', 'betterstack.statusPages');
@@ -477,29 +491,41 @@ export function planPosthog(cfg, state) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Better Stack Uptime: uptime monitors and heartbeats (by name), status pages (by subdomain) and their resources (by
-// public_name). A resource points at a monitor or heartbeat by name or by numeric id.
+// Better Stack Uptime: uptime monitors and heartbeats (by name), status pages (by subdomain) and
+// their resources (by public_name). A resource points at a monitor or heartbeat by name or by
+// numeric id.
 // state: { heartbeats, monitors, statusPages: [{ id, attributes, resources: [...] }] } (JSON:API)
 
-// Spec fields of an uptime monitor, and the check frequencies (seconds) Better Stack accepts for
-// the HTTP monitor types.
-const UPTIME_KEYS = ['name', 'url', 'expectedStatus', 'interval', 'paused'];
+// Spec fields of an uptime monitor. The allowed check frequencies (seconds) are the enumerated
+// "Valid values" list of the Better Stack create-monitor docs page, checked 2026-11-28.
+const UPTIME_KEYS = [
+  'name',
+  'url',
+  'expectedStatus',
+  'interval',
+  'paused',
+  'teamName',
+];
 export const UPTIME_INTERVALS = [30, 45, 60, 120, 180, 300, 600, 900, 1800];
 export const DEFAULT_UPTIME_INTERVAL = 180;
 
-/** The Better Stack API body for one `uptime` entry in the spec. */
-export function uptimeBody(u) {
-  const body = {
-    pronounceable_name: u.name,
-    url: u.url,
-    check_frequency: u.interval ?? DEFAULT_UPTIME_INTERVAL,
-  };
-  if (u.expectedStatus === undefined) body.monitor_type = 'status';
-  else {
+const codeSet = (v) => [...new Set([].concat(v))].sort((a, b) => a - b);
+
+/**
+ * The Better Stack API body for one `uptime` entry: only the fields the spec states. On create the
+ * defaults (180 s, type `status`) are added and `team_name` is sent; neither applies to an update,
+ * so a field the spec leaves out is never compared and never reverts a console change.
+ */
+export function uptimeBody(u, { create = false } = {}) {
+  const body = { pronounceable_name: u.name, url: u.url };
+  if (u.interval !== undefined || create)
+    body.check_frequency = u.interval ?? DEFAULT_UPTIME_INTERVAL;
+  if (u.expectedStatus !== undefined) {
     body.monitor_type = 'expected_status_code';
-    body.expected_status_codes = [].concat(u.expectedStatus);
-  }
+    body.expected_status_codes = codeSet(u.expectedStatus);
+  } else if (create) body.monitor_type = 'status';
   if (u.paused !== undefined) body.paused = u.paused;
+  if (create && u.teamName !== undefined) body.team_name = u.teamName;
   return body;
 }
 
@@ -510,6 +536,7 @@ export function planBetterstack(cfg, state) {
   const steps = [];
   const heartbeatIds = new Map();
   const monitorIds = new Map();
+  const monitorSkips = new Map(); // duplicate monitor name -> the note a resource reports
   // Monitors are matched by pronounceable_name (the spec's `name`). Only the fields the spec
   // states are compared or sent, and a monitor the spec does not name is never touched.
   for (const u of cfg.uptime ?? []) {
@@ -520,6 +547,7 @@ export function planBetterstack(cfg, state) {
       u.name,
     );
     if (ambiguous) {
+      monitorSkips.set(u.name, ambiguous);
       steps.push(
         step('betterstack', 'uptime monitor', u.name, {
           action: 'skip',
@@ -535,13 +563,22 @@ export function planBetterstack(cfg, state) {
         step('betterstack', 'uptime monitor', u.name, {
           action: 'create',
           saveAs: ref,
-          request: { method: 'POST', path: '/api/v2/monitors', body: want },
+          request: {
+            method: 'POST',
+            path: '/api/v2/monitors',
+            body: uptimeBody(u, { create: true }),
+          },
         }),
       );
       continue;
     }
     monitorIds.set(u.name, hit.id);
-    const changes = changedKeys(want, hit);
+    const changes = changedKeys(
+      want,
+      Array.isArray(hit.expected_status_codes)
+        ? { ...hit, expected_status_codes: codeSet(hit.expected_status_codes) }
+        : hit,
+    );
     steps.push(
       changes.length === 0
         ? step('betterstack', 'uptime monitor', u.name, { action: 'unchanged' })
@@ -610,6 +647,7 @@ export function planBetterstack(cfg, state) {
         error: `${hits.length ? 'several' : 'no'} heartbeats named "${ref}"`,
       };
     }
+    if (monitorSkips.has(ref)) return { error: monitorSkips.get(ref) };
     if (monitorIds.has(ref)) return { id: monitorIds.get(ref) };
     const hits = state.monitors.filter(
       (x) => x.attributes?.pronounceable_name === ref,
