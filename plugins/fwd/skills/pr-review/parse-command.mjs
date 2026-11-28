@@ -381,7 +381,11 @@ function apiFlagsIn(cmd, depth) {
     }
     const args = ghApiArgs(words);
     if (!args) {
-      if (API_HOST_PATH.test(words.join(' '))) flags.push('api');
+      // A command word that is a variable (`$GH api graphql ...`) hides which tool runs: an `api`
+      // call through it cannot be read, so it counts like an unreadable GraphQL query.
+      if (words.some((w, i) => w.startsWith('$') && words[i + 1] === 'api'))
+        flags.push('queue');
+      else if (API_HOST_PATH.test(words.join(' '))) flags.push('api');
       continue;
     }
     if (args.some((a) => GRAPHQL_PATH.test(a))) {

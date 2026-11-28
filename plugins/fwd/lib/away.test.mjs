@@ -10,6 +10,7 @@ import {
   awayWindow,
   clearAway,
   setAway,
+  statusLine,
 } from './away.mjs';
 
 // CLAUDE_CONFIG_DIR is scratch too: awayState also reads the derived folder under it, never the
@@ -73,6 +74,18 @@ test('a file that exists but cannot be parsed is unknown, never present', () => 
     // awayUntil keeps its old reading for the callers that rely on it.
     assert.equal(awayUntil(e), null);
   }
+});
+
+test('statusLine prints what the gate decides, including unknown', () => {
+  const e = env();
+  assert.equal(statusLine(e), 'present');
+  const until = setAway(1, e, 1_000);
+  assert.equal(
+    statusLine(e, 2_000),
+    `away until ${new Date(until).toISOString()}`,
+  );
+  writeFileSync(join(e.CLAUDE_PLUGIN_DATA, 'away.json'), '{');
+  assert.match(statusLine(e), /^unknown/);
 });
 
 test('a directory where the file should be is unknown', () => {

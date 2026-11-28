@@ -231,6 +231,17 @@ test('graphql inside a shell wrapper is still read', () => {
   );
 });
 
+test('a variable command word before `api` reads as queue', () => {
+  for (const cmd of [
+    `$GH api graphql -f query='${DIRECT}'`,
+    `GH=gh; $GH api graphql -f query='${ENQUEUE}'`,
+    'echo hi && ${GH} api repos/o/r/pulls/1/merge -X PUT',
+  ]) {
+    assert.ok(mergeFlags(cmd).includes('queue'), cmd);
+  }
+  assert.deepEqual(mergeFlags('echo $HOME'), []);
+});
+
 test('flags from several forms in one line are reported once each', () => {
   assert.deepEqual(
     mergeFlags(`${M} 42 --auto && ${gql(ENQUEUE)} && ${gql(DIRECT)}`),
