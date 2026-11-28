@@ -93,8 +93,10 @@ export const RISKY_PATH = {
  * The risky runtime paths among a PR's files: each `{ filename, previous_filename? }` (a rename OUT
  * of a risky path still touches it), less documentation, copy files (the copy class wins over a
  * payments word in the path), tests and the `nonRuntime` paths the gate proved do not change what
- * runs. The gate (pr-gate.mjs) and the escape sweep (escape-sweep.mjs)
- * both read risk through this one function.
+ * runs. The gate (pr-gate.mjs) and the escape sweep (escape-sweep.mjs) both read risk through this
+ * one function, but they differ in `nonRuntime`: the gate adds the dependency-only manifests and
+ * lockfiles it proved from head text, which the sweep never fetches, so the sweep may count a
+ * dependency-only PR as risky where the gate does not (the conservative direction).
  */
 export const riskyPathsOf = (files, nonRuntime = new Set()) =>
   files

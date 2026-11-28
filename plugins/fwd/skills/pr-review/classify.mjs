@@ -516,7 +516,7 @@ export function isDependencyFieldsChange(
 
 // The paths the gate counts as the dependency class: each modified manifest whose change
 // isDependencyFieldsChange proves (`headTextOf` returns its head text, or throws when it cannot),
-// and, only when at least one manifest is proven, the modified lockfiles beside it. A lockfile
+// and the modified lockfiles in the same folder as a proven manifest or in an ancestor folder of it. A lockfile
 // alone proves nothing about what changed, and a manifest's own version bump is not a dependency
 // change, so neither earns the class: the path decides, as it always did.
 export function dependencyPaths(files, headTextOf) {
@@ -530,8 +530,20 @@ export function dependencyPaths(files, headTextOf) {
     }
   }
   if (proven.size === 0) return proven;
+  const dirOf = (p) => p.split('/').slice(0, -1).join('/');
+  // A lockfile covers the manifests in its own folder and below (a root lockfile covers the
+  // workspace manifests); a manifest bump in one folder does not exempt another folder's lockfile.
+  const covers = (lockDir, manifestDir) =>
+    lockDir === '' ||
+    manifestDir === lockDir ||
+    manifestDir.startsWith(`${lockDir}/`);
+  const manifestDirs = [...proven].map(dirOf);
   for (const f of files)
-    if (isLockfile(f.filename) && f.status === 'modified')
+    if (
+      isLockfile(f.filename) &&
+      f.status === 'modified' &&
+      manifestDirs.some((d) => covers(dirOf(f.filename), d))
+    )
       proven.add(f.filename);
   return proven;
 }

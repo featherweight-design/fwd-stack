@@ -874,6 +874,37 @@ test('a glob over a folder the probe finds free of login files is allowed; one t
   assert.match(secretDecision('cat *.json') ?? '', /stored login/);
 });
 
+test('a command that writes does not get the clean-folder allowance', () => {
+  const clean = { hasCredentialFile: () => false, cwd: '/tmp/x' };
+  for (const cmd of [
+    'cp "$F" /tmp/s/a.json; cat /tmp/s/*.json',
+    'mv "$F" /tmp/s/a.json && cat /tmp/s/*.json',
+    'ln -s "$F" /tmp/s/a.json; cat /tmp/s/*.json',
+    'echo x | tee /tmp/s/a.json; cat /tmp/s/*.json',
+    'cat /tmp/s/*.json > /tmp/out.txt',
+  ])
+    assert.match(secretDecision(cmd, clean) ?? '', /stored login/, cmd);
+  // Read-only commands, and a redirect to /dev/null or a descriptor, keep it.
+  for (const cmd of [
+    'cat /tmp/s/*.json',
+    'grep -l foo /tmp/s/*.json 2>&1',
+    'grep -l foo /tmp/s/*.json 2>/dev/null',
+  ])
+    assert.equal(secretDecision(cmd, clean), null, cmd);
+});
+
+test('a brace list that spans a slash is judged word by word', () => {
+  assert.match(
+    secretDecision('cat ~/{.aws/credentials,x}') ?? '',
+    /stored login/,
+  );
+  assert.match(
+    secretDecision('cat ~/{x,.aws/credentials}') ?? '',
+    /stored login/,
+  );
+  assert.equal(secretDecision('cat ~/{notes/a,notes/b}'), null);
+});
+
 test('an unresolved $ in a glob folder stays conservative whatever the probe says', () => {
   const clean = { hasCredentialFile: () => false, cwd: '/tmp/x' };
   assert.match(

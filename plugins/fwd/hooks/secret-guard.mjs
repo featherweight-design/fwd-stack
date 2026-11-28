@@ -390,9 +390,12 @@ const CREDENTIAL_TAILS = [
 // Bracket expressions (`[.]x`, `[!x]*`, `[^x]*`) count as any one character. There is no
 // names-only exception: a regex cannot tell every way dotfile globbing gets switched on, so a glob
 // stays able to match a dotfile wherever it appears, in a folder segment or a `for` word list too.
-// Brace lists (`{a,b}`, `{,}`) and extglob or zsh groups (`@(x)`, `+(x)`, `(x)`) cannot be
-// modelled by the regex below, so a segment that has one may match anything. A bare `{}` (an
-// xargs or find placeholder), prose such as `fix(scope)` and anything with a space are not groups.
+// Brace lists are expanded (`{a,b}x` is `ax` and `bx`, `{a..c}` is `a`, `b`, `c`) and each word is
+// matched on its own, so a jq filter such as `{state,files}` names no login file. A list or range
+// that cannot be expanded (over 64 words, a mixed range) and a parameter expansion with a comma
+// (`${VAR:-a,b}`) may match anything, as do extglob or zsh groups (`@(x)`, `+(x)`, `(x)`). A bare
+// `{}` (an xargs or find placeholder), prose such as `fix(scope)` and anything with a space are
+// not groups.
 const EXT_GROUP = /(^|[@+?*!])\(/;
 const BRACE_LIST = /\{[^{}]*,[^{}]*\}/;
 // A parameter expansion with a comma (`${VAR:-a,b}`) is not a list of words, so it stays "may match
@@ -478,6 +481,16 @@ export function isCredentialFile(word, cwd = cwdNow) {
     .replace(/^@/, '')
     .replace(/^--?[A-Za-z][\w-]*=/, '');
   raw = expandOld(raw);
+  // A brace list that spans a slash (`~/{.aws/credentials,x}`) would be cut apart by the split
+  // below. Each word it expands to is judged as a path of its own; a list that cannot be expanded
+  // is read as naming a login file.
+  if (
+    /\{[^{}/]*\/[^{}]*,[^{}]*\}|\{[^{}]*,[^{}]*\/[^{}]*\}/.test(raw) &&
+    !/\s/.test(raw)
+  ) {
+    const words = braceWords(raw);
+    return words === null || words.some((w) => isCredentialFile(w, cwd));
+  }
   // A relative name typed from inside the folder (`cat credentials` in ~/.aws) still names the file.
   if (cwd && !/^[/~$]/.test(raw)) raw = `${cwd}/${raw}`;
   const path = raw.toLowerCase();
@@ -1621,10 +1634,24 @@ function judge(command, depth = 0) {
 // false), or null when it cannot tell.
 // `options.hasCredentialFile(dir)` says the same for a stored login file, and `options.cwd` is
 // the folder a relative path is read from.
+const WRITER_WORD =
+  /(^|[\s;&|(`'"])(cp|mv|ln|install|rsync|tee|dd|touch|tar|unzip|eval|source|\.|sh|bash|zsh|exec|curl|wget|sed|perl|python3?|node|ruby)(\s|$)/;
+// A command that may create or change a file: a writer word, or a redirect other than to /dev/null
+// or a file descriptor.
+function writesFiles(command) {
+  const bare = command
+    .replace(/\d*>&\d+|\d*>>?\s*\/dev\/null/g, '')
+    .replace(/<\(/g, '(');
+  return WRITER_WORD.test(bare) || />/.test(bare);
+}
 export function secretDecision(command, options = {}) {
   if (typeof command !== 'string' || !command.trim()) return null;
   envProbe = options.hasEnvFile ?? null;
-  credentialProbe = options.hasCredentialFile ?? null;
+  // The probe reads the disk now, and a command that writes can change what a glob finds before it
+  // runs (`cp "$F" /tmp/s/a.json; cat /tmp/s/*.json`), so it is trusted for read-only commands only.
+  credentialProbe = writesFiles(command)
+    ? null
+    : (options.hasCredentialFile ?? null);
   cwdNow = options.cwd ?? null;
   dotglobSeen = dotglobOn(command);
   try {

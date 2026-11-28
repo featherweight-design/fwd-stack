@@ -16,7 +16,10 @@
 // signals are not read, because each needs more than the file list: a destructive diff (the gate's
 // DESTRUCTIVE regex over added lines; a migration path is risky by path anyway) and a comment-only
 // edit to a risky file (which needs the head file's text). So a PR risky only by a destructive call
-// in an ordinary file is missed, and a comment-only edit to a risky file is counted.
+// in an ordinary file is missed, and a comment-only edit to a risky file is counted. The dependency-only
+// class (classify.mjs) is not applied either: proving it needs each package.json's head text, which
+// the sweep does not fetch, so a dependency-only PR under a risky folder is counted as risky here
+// though the gate does not. Over-flagging is the conservative direction for a sweep.
 //
 // Read-only. The pure logic below takes plain data and is tested in escape-sweep.test.mjs; the gh
 // calls sit in the thin layer at the bottom, which runs only when this file is executed.

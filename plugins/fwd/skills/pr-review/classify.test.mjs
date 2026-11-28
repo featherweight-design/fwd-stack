@@ -827,3 +827,34 @@ test("a manifest's own version bump is not a dependency change", () => {
   assert.equal(proven.size, 0);
   assert.equal(isDependencyOnly([bump], proven), false);
 });
+
+test('a lockfile joins the dependency class only in the manifest folder or above it', () => {
+  const edit = manifestChange(
+    [
+      '@@ -7,2 +7,2 @@',
+      '-    "a": "^1.0.0",',
+      '+    "a": "^1.1.0",',
+      '     "b": "^2.0.0"',
+    ],
+    { filename: 'apps/a/package.json' },
+  );
+  const lock = (filename) => ({ filename, status: 'modified' });
+  const covered = (lockPath) =>
+    dependencyPaths([edit, lock(lockPath)], () => MANIFEST).has(lockPath);
+  assert.equal(covered('apps/a/pnpm-lock.yaml'), true);
+  assert.equal(covered('pnpm-lock.yaml'), true);
+  // A sibling or unrelated folder's lockfile is not exempted by a manifest bump elsewhere.
+  assert.equal(covered('packages/auth/pnpm-lock.yaml'), false);
+  assert.equal(covered('apps/b/pnpm-lock.yaml'), false);
+  assert.equal(covered('apps/a/sub/pnpm-lock.yaml'), false);
+  assert.equal(
+    isDependencyOnly(
+      [edit, lock('packages/auth/pnpm-lock.yaml')],
+      dependencyPaths(
+        [edit, lock('packages/auth/pnpm-lock.yaml')],
+        () => MANIFEST,
+      ),
+    ),
+    false,
+  );
+});
