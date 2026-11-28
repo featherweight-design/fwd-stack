@@ -7,8 +7,10 @@ import {
   checksState,
   climb,
   describeRung,
+  describeStalled,
   FLAG_GRACE_MINUTES,
   FLAG_RUNG,
+  GROUP_KEY,
   describeEvent,
   heldPrs,
   lookupBatch,
@@ -21,6 +23,7 @@ import {
   readSnap,
   settle,
   snapshots,
+  stalledGroups,
   stalledPrs,
   transitions,
   wakeClass,
@@ -81,6 +84,80 @@ test('a PR labelled hold is waiting on purpose, not stalled', () => {
     ).map((p) => p.number),
     [6],
   );
+});
+
+const dep = (n, at, extra = {}) => ({
+  ...pr(n, at),
+  title: `bump ${n}`,
+  headRefName: `dependabot/${n}`,
+  labels: [{ name: 'dependencies' }],
+  author: { login: 'app/dependabot', is_bot: true },
+  ...extra,
+});
+
+test('dependency PRs are one stalled item, quiet only when the newest is', () => {
+  const out = stalledGroups(
+    [
+      dep(12, '2026-10-27T19:00:00Z'),
+      dep(10, '2026-10-27T20:00:00Z'),
+      dep(11, '2026-10-27T19:30:00Z', { author: { login: 'x[bot]' } }),
+      pr(5, '2026-10-27T18:00:00Z'),
+      dep(13, '2026-10-27T10:00:00Z', { isDraft: true }),
+      dep(14, '2026-10-27T10:00:00Z', {
+        labels: [{ name: 'dependencies' }, { name: 'hold' }],
+      }),
+    ],
+    now,
+  );
+  assert.deepEqual(
+    out.map((p) => [p.number, p.quietMinutes]),
+    [
+      [5, 180],
+      [GROUP_KEY, 60],
+    ],
+  );
+  assert.deepEqual(out[1].numbers, [10, 11, 12]);
+  assert.equal(
+    describeStalled(out[1]),
+    '  3 dependency PRs quiet, numbers #10 #11 #12 (rung clock 60m)',
+  );
+  assert.equal(out[0].numbers, undefined);
+  // One member touched 10 minutes ago keeps the whole group out of the list.
+  assert.deepEqual(
+    stalledGroups(
+      [dep(10, '2026-10-27T20:00:00Z'), dep(11, '2026-10-27T20:50:00Z')],
+      now,
+    ),
+    [],
+  );
+});
+
+test('a lone dependency PR keeps the group key but prints as itself', () => {
+  const [one] = stalledGroups([dep(10, '2026-10-27T19:00:00Z')], now);
+  assert.equal(one.number, GROUP_KEY);
+  assert.deepEqual(one.numbers, [10]);
+  assert.equal(one.title, 'bump 10');
+  assert.equal(
+    describeStalled(one),
+    '  #10 quiet 120m (rung clock): bump 10 (dependabot/10)',
+  );
+});
+
+test('only a bot-authored dependencies PR joins the group', () => {
+  const out = stalledGroups(
+    [
+      dep(20, '2026-10-27T19:00:00Z', {
+        author: { login: 'alice', is_bot: false },
+      }),
+      dep(21, '2026-10-27T19:00:00Z', { author: undefined }),
+      dep(10, '2026-10-27T19:00:00Z'),
+      dep(11, '2026-10-27T19:00:00Z'),
+    ],
+    now,
+  );
+  assert.deepEqual(out.map((p) => p.number).sort(), [20, 21, GROUP_KEY]);
+  assert.deepEqual(out.find((p) => p.number === GROUP_KEY).numbers, [10, 11]);
+  assert.equal(out.find((p) => p.number === 20).numbers, undefined);
 });
 
 const run = (status, conclusion) => ({ status, conclusion });
@@ -499,4 +576,48 @@ test('climb: a due PR carries the rung-clock minutes, not the updatedAt age', ()
   const was = { 1: entry(0, T0 - 60 * MIN, { since: T0 - 31 * MIN }) };
   const { due } = climb([quiet(1, 500)], was, [], T0);
   assert.equal(due[0].quietMinutes, 31);
+});
+
+test('climb: a dependency group keeps one ladder as members come and go', () => {
+  const at = (h) => `2026-10-27T${h}Z`;
+  const poll = (prs, ladder = {}, reset = []) =>
+    climb(stalledGroups(prs, now), ladder, reset, T0);
+  // (a) the lowest member merges after rung 3: no re-fire, the entry stays under the group key.
+  const first = poll([dep(10, at('19:00:00')), dep(11, at('19:00:00'))]);
+  assert.equal(first.due[0].rung, 3);
+  assert.deepEqual(Object.keys(first.next), [GROUP_KEY]);
+  const afterMerge = poll([dep(11, at('19:00:00'))], first.next);
+  assert.deepEqual(afterMerge.due, []);
+  assert.equal(afterMerge.next[GROUP_KEY].rung, 3);
+  // (b) the newest member leaves, so updatedAt regresses: the rung and stored time are kept.
+  const held3 = { [GROUP_KEY]: entry(3, T0, { at: at('19:30:00') }) };
+  const regressed = poll([dep(10, at('19:00:00'))], held3);
+  assert.deepEqual(regressed.due, []);
+  assert.equal(regressed.next[GROUP_KEY].rung, 3);
+  assert.equal(regressed.next[GROUP_KEY].at, at('19:30:00'));
+  // A forward move is real activity and starts the group over: 60 minutes quiet is rung 2.
+  const forward = poll([dep(10, at('20:00:00'))], held3);
+  assert.equal(forward.due[0].rung, 2);
+  assert.equal(forward.next[GROUP_KEY].at, at('20:00:00'));
+  // (c) an event on a member that is not the lowest resets the group; another PR's does not (the ladder
+  // continues to rung 3).
+  const two = { [GROUP_KEY]: entry(2, T0, { at: at('19:00:00') }) };
+  const members = [
+    dep(10, at('19:00:00')),
+    dep(11, at('19:00:00')),
+    dep(12, at('19:00:00')),
+  ];
+  const reset = poll(members, two, [12]);
+  assert.deepEqual(reset.due, []);
+  assert.deepEqual(reset.next[GROUP_KEY], {
+    rung: 0,
+    at: at('19:00:00'),
+    ts: T0,
+    since: T0,
+  });
+  assert.equal(poll(members, two, [99]).next[GROUP_KEY].rung, 3);
+  // (d) shrinking to one member and growing back never re-fires a rung already reported.
+  const lone = poll([dep(11, at('19:00:00'))], first.next);
+  const again = poll(members.slice(0, 2), lone.next);
+  assert.deepEqual([lone.due, again.due], [[], []]);
 });
