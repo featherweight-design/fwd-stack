@@ -131,7 +131,7 @@ Staging exists to be checked before a release, not to run all day. Neon bills co
 
 ## Monitoring dashboards by API
 
-Sentry dashboards, PostHog insights and dashboards, and Better Stack status pages and heartbeats are built from a spec by API, never clicked together in a console.
+Sentry dashboards, PostHog insights and dashboards, and Better Stack uptime monitors, status pages and heartbeats are built from a spec by API, never clicked together in a console.
 
 - [ ] **The app keeps its spec at `.claude/fwd/monitoring.json`**, in the schema in [`monitoring-spec.md`](monitoring-spec.md) ([`monitoring.example.json`](monitoring.example.json) is a fictional example). It holds names and ids, never a token. _Why:_ a dashboard made by hand cannot be reviewed, rebuilt or copied to the next app, and drifts without anyone noticing.
 - [ ] **Apply it with `monitoring-apply.mjs`** from this skill's folder, run from the app's root:
@@ -147,7 +147,7 @@ Sentry dashboards, PostHog insights and dashboards, and Better Stack status page
 - [ ] **The owner creates the tokens (owner)** and keeps them in `~/.config/fwd/monitoring.env` (outside every repo; `--env-file` names another file). The tool reads only these variables, and prints none of them:
   - `FWD_SENTRY_TOKEN`: a Sentry auth token with `org:read` (the dashboard endpoints accept `org:read`, `org:write` or `org:admin`; use `org:write` if a write is refused).
   - `FWD_POSTHOG_KEY`: a PostHog personal API key scoped to the project, with `insight:read`, `insight:write`, `dashboard:read` and `dashboard:write`.
-  - `FWD_BETTERSTACK_TOKEN`: a Better Stack team-scoped Incidents (Uptime) API token, or a global API token (then heartbeats need `team_name` in the spec).
+  - `FWD_BETTERSTACK_TOKEN`: a Better Stack team-scoped Incidents (Uptime) API token, or a global API token (then heartbeats need `team_name` in the spec; uptime monitors do not support it yet, so use a team-scoped token).
 
   In a dry run a vendor without its token is skipped with a note. `--apply` refuses to start until every vendor it would touch has one. _Why:_ the tokens can edit live monitoring, so they stay with the owner and out of every file an agent writes.
 
@@ -165,7 +165,7 @@ Flow design and error handling live in [`auth-flows`](../auth-flows/SKILL.md). T
 
 - [ ] **Add one uptime monitor per production app on its health route** (`/api/health`). Interval **3 minutes** for a small app, a **30 second** confirmation period before it pages, and one alert channel the owner reads on a phone (push or SMS first, email second). Staging gets no monitor.
 - [ ] **Keep the health route off the database.** It returns 200 from the app process alone. A second route (`/api/health/deep`) checks the database and is polled by hand or at 30 minutes or slower, never at the shallow interval. _Why:_ a poll under the 5-minute suspend window keeps a serverless database awake around the clock (see Neon).
-- [ ] **No writer exists for this yet.** `monitoring-apply.mjs` manages heartbeats and status pages and looks up existing monitors by name; it does not create them. Create the monitor in the Better Stack console, or with its Uptime API and the owner's token (owner). Add it to the status page by name afterward through the spec.
+- [ ] **Declare it in the spec** under `betterstack.uptime` (`name`, `url`, optional `interval` in seconds, default 180, and `expectedStatus`; see `monitoring-spec.md`) and run `monitoring-apply.mjs`, which creates or updates the monitor by API and never deletes one. It does not set the confirmation period or the alert channel: set those in the Better Stack console once (owner). The console is also the fallback for the whole monitor, or the Uptime API with the owner's token. Add the monitor to the status page by name through the spec.
 
 ## Email (transactional sending domain, Resend)
 

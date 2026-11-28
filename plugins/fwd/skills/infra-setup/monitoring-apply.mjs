@@ -170,9 +170,11 @@ async function betterstackAll(client, path) {
 
 async function betterstackState(client, cfg) {
   const pages = cfg.statusPages ?? [];
-  const wantsMonitors = pages.some((p) =>
-    (p.resources ?? []).some((r) => typeof r.monitor === 'string'),
-  );
+  const wantsMonitors =
+    (cfg.uptime ?? []).length > 0 ||
+    pages.some((p) =>
+      (p.resources ?? []).some((r) => typeof r.monitor === 'string'),
+    );
   const heartbeats = await betterstackAll(client, '/api/v2/heartbeats');
   const monitors = wantsMonitors
     ? await betterstackAll(client, '/api/v2/monitors')

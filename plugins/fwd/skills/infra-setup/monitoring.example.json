@@ -95,6 +95,14 @@
     ]
   },
   "betterstack": {
+    "uptime": [
+      {
+        "name": "Acme health",
+        "url": "https://acme.example.com/api/health",
+        "expectedStatus": 200,
+        "interval": 180
+      }
+    ],
     "heartbeats": [
       { "name": "Acme nightly job", "period": 86400, "grace": 3600 }
     ],

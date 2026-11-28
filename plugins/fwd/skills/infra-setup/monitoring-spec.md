@@ -8,12 +8,12 @@ The spec holds names and ids, never a token. Tokens come from the environment (s
 
 ## Top level
 
-| Key           | Type   | Notes                                             |
-| ------------- | ------ | ------------------------------------------------- |
-| `app`         | string | Optional label for people reading the file.       |
-| `sentry`      | object | Organization dashboards.                          |
-| `posthog`     | object | Saved insights and the dashboards that hold them. |
-| `betterstack` | object | Better Stack Uptime heartbeats and status pages.  |
+| Key           | Type   | Notes                                                   |
+| ------------- | ------ | ------------------------------------------------------- |
+| `app`         | string | Optional label for people reading the file.             |
+| `sentry`      | object | Organization dashboards.                                |
+| `posthog`     | object | Saved insights and the dashboards that hold them.       |
+| `betterstack` | object | Better Stack Uptime monitors, heartbeats, status pages. |
 
 ## `sentry`
 
@@ -65,8 +65,24 @@ already on the dashboard that the spec does not name stays.
 | Key           | Type   | Notes                                                    |
 | ------------- | ------ | -------------------------------------------------------- |
 | `host`        | string | Default `https://incidents.betterstack.com`.             |
+| `uptime`      | array  | Uptime monitors, matched by `name`.                      |
 | `heartbeats`  | array  | Matched by `name`.                                       |
 | `statusPages` | array  | Matched by `subdomain`, which Better Stack keeps unique. |
+
+An uptime monitor takes `name` and `url` (required) and optionally:
+
+| Key              | Type             | Notes                                                                                                                |
+| ---------------- | ---------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `interval`       | number (seconds) | Check frequency. Default `180` (3 minutes). One of 30, 45, 60, 120, 180, 300, 600, 900, 1800.                        |
+| `expectedStatus` | number or array  | Status codes that count as up (100 to 599). Sets `monitor_type` to `expected_status_code`; left out, it is `status`. |
+| `paused`         | boolean          | Pause or resume the monitor.                                                                                         |
+
+The monitor is matched by its `pronounceable_name`, which is the spec's `name`. A monitor the
+account holds that the spec does not name is never touched, and a name held twice is skipped with a
+note. Only the fields the spec states are compared and sent, so settings made in the console
+(alert policy, timeout, confirmation period) survive an update. The tool does not set the
+confirmation period or the alert channel; set them in the console once. A status page resource can
+name a monitor created by the same run.
 
 A heartbeat is sent as written: `name`, `period` and `grace` (seconds; period at least 30) are
 required, and the API's other fields (`email`, `sms`, `call`, `push`, `team_wait`, `policy_id`,
