@@ -74,4 +74,5 @@ test('a flags-only call (no PR to name) is refused while away and allowed when p
 test('--flags-only with no flags is not an allow: it falls through to the usage error', () => {
   const r = run(dataDir(), '--action', 'merge', '--flags-only');
   assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /usage: pr-gate\.mjs/);
 });
