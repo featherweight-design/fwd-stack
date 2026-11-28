@@ -1,8 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import {
   awayState,
@@ -86,6 +88,19 @@ test('statusLine prints what the gate decides, including unknown', () => {
   );
   writeFileSync(join(e.CLAUDE_PLUGIN_DATA, 'away.json'), '{');
   assert.match(statusLine(e), /^unknown/);
+});
+
+test('the status command prints present, then unknown for a damaged window', () => {
+  const e = env();
+  const run = () =>
+    execFileSync(
+      process.execPath,
+      [fileURLToPath(new URL('./away.mjs', import.meta.url)), 'status'],
+      { env: { ...process.env, ...e }, encoding: 'utf8' },
+    ).trim();
+  assert.equal(run(), 'present');
+  writeFileSync(join(e.CLAUDE_PLUGIN_DATA, 'away.json'), '{');
+  assert.match(run(), /^unknown \(window unreadable/);
 });
 
 test('a directory where the file should be is unknown', () => {

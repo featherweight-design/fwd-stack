@@ -371,6 +371,44 @@ const isPutMethod = (args) =>
     return m?.toUpperCase() === 'PUT';
   });
 
+const isRestMerge = (args) =>
+  isPutMethod(args) &&
+  args.some((a) => /(?:^|\/)repos\/[^/]+\/[^/]+\/pulls\/[^/]+\/merge$/.test(a));
+
+// Index of the `api` word that follows an expanding word (`$GH`, `"$GH"`, `${GH:-gh}`) with only
+// repository and host flags between, or -1. The tokenizer ends the command at a `$(...)` or a
+// backtick substitution, so `$(command -v gh) api` leaves a command that starts with `api` or
+// with flags before it: that start counts as the expanding word.
+function hiddenApiAt(words) {
+  const skipFlags = (i) => {
+    while (
+      i < words.length &&
+      (isRepoFlag(words[i]) || /^--hostname(?:=|$)/.test(words[i]))
+    )
+      i += ['-R', '--repo', '--hostname'].includes(words[i]) ? 2 : 1;
+    return i;
+  };
+  if (words[0] === 'api' || words[0]?.startsWith('-')) {
+    const i = skipFlags(0);
+    if (words[i] === 'api') return i;
+  }
+  // Only a command word counts: leading assignments, wrappers and their flags or counts may
+  // precede it, but `echo $X api` has an argument there.
+  for (let at = 0; at < words.length; at++) {
+    if (wordExpands(words[at])) {
+      const i = skipFlags(at + 1);
+      if (words[i] === 'api') return i;
+    }
+    if (
+      !/^(?:\w+=.*|-.*|\d+|env|sudo|command|exec|nohup|time|timeout|xargs)$/.test(
+        words[at],
+      )
+    )
+      break;
+  }
+  return -1;
+}
+
 function apiFlagsIn(cmd, depth) {
   const flags = [];
   for (const words of simpleCommands(cmd)) {
@@ -381,11 +419,14 @@ function apiFlagsIn(cmd, depth) {
     }
     const args = ghApiArgs(words);
     if (!args) {
-      // A command word that is a variable (`$GH api graphql ...`) hides which tool runs: an `api`
-      // call through it cannot be read, so it counts like an unreadable GraphQL query.
-      if (words.some((w, i) => w.startsWith('$') && words[i + 1] === 'api'))
+      // An expanding word before `api` hides which tool runs, so the call counts like an
+      // unreadable GraphQL query. A false deny for `$PKG api` is cheap; a missed hidden merge is not.
+      const hidden = hiddenApiAt(words);
+      if (hidden !== -1) {
         flags.push('queue');
-      else if (API_HOST_PATH.test(words.join(' '))) flags.push('api');
+        if (isRestMerge(words.slice(hidden + 1))) flags.push('api');
+      }
+      if (API_HOST_PATH.test(words.join(' '))) flags.push('api');
       continue;
     }
     if (args.some((a) => GRAPHQL_PATH.test(a))) {
@@ -395,13 +436,7 @@ function apiFlagsIn(cmd, depth) {
         if (GRAPHQL_QUEUE.test(t)) flags.push('queue');
         if (GRAPHQL_MERGE.test(t)) flags.push('api');
       }
-    } else if (
-      isPutMethod(args) &&
-      args.some((a) =>
-        /(?:^|\/)repos\/[^/]+\/[^/]+\/pulls\/[^/]+\/merge$/.test(a),
-      )
-    )
-      flags.push('api');
+    } else if (isRestMerge(args)) flags.push('api');
   }
   return flags;
 }

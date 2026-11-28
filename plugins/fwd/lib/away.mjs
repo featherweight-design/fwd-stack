@@ -94,7 +94,7 @@ export function statusLine(env = process.env, now = Date.now()) {
   const { state, until } = awayWindow(env, now);
   if (state === 'away') return `away until ${new Date(until).toISOString()}`;
   return state === 'unknown'
-    ? 'unknown (window unreadable; the gate treats it as away)'
+    ? 'unknown (window unreadable; the merge gate treats it as away, lane rotation as present)'
     : 'present';
 }
 
