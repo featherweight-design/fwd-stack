@@ -15,7 +15,7 @@
 // diff carries a hard-risky signal (HARD_RISKY below, or a destructive diff): there a wrong
 // declaration costs data, money or access, so a lane's word is not enough.
 
-import { isDoc } from './classify.mjs';
+import { isCopyPath, isDoc } from './classify.mjs';
 import { sectionState } from './claude-review.mjs';
 
 // ---- risky paths -------------------------------------------------------------
@@ -91,8 +91,9 @@ export const RISKY_PATH = {
 
 /**
  * The risky runtime paths among a PR's files: each `{ filename, previous_filename? }` (a rename OUT
- * of a risky path still touches it), less documentation, tests and the `nonRuntime` paths the gate
- * proved do not change what runs. The gate (pr-gate.mjs) and the escape sweep (escape-sweep.mjs)
+ * of a risky path still touches it), less documentation, copy files (the copy class wins over a
+ * payments word in the path), tests and the `nonRuntime` paths the gate proved do not change what
+ * runs. The gate (pr-gate.mjs) and the escape sweep (escape-sweep.mjs)
  * both read risk through this one function.
  */
 export const riskyPathsOf = (files, nonRuntime = new Set()) =>
@@ -101,6 +102,7 @@ export const riskyPathsOf = (files, nonRuntime = new Set()) =>
     .filter(
       (p) =>
         !isDoc(p) &&
+        !isCopyPath(p) &&
         !nonRuntime.has(p) &&
         !/\.(test|spec)\.[cm]?[jt]sx?$/.test(p) &&
         RISKY_PATH.test(p),

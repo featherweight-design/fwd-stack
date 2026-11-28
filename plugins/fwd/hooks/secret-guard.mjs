@@ -393,10 +393,40 @@ const CREDENTIAL_TAILS = [
 // Brace lists (`{a,b}`, `{,}`) and extglob or zsh groups (`@(x)`, `+(x)`, `(x)`) cannot be
 // modelled by the regex below, so a segment that has one may match anything. A bare `{}` (an
 // xargs or find placeholder), prose such as `fix(scope)` and anything with a space are not groups.
-const WILD_GROUP = /\{[^}]*,[^}]*\}|(^|[@+?*!])\(/;
+const EXT_GROUP = /(^|[@+?*!])\(/;
+const BRACE_LIST = /\{[^{}]*,[^{}]*\}/;
+// Every word a brace list in `seg` expands to (`{a,b}x` is `ax` and `bx`), innermost list first, or
+// null when there are more than 64, which the caller reads as "may match anything". A jq filter such
+// as `{state,files:[.files[].path]}` is a brace list whose words name no login file; reading it as a
+// wildcard denied `gh pr view --jq '{...}'`.
+function braceWords(seg) {
+  let words = [seg];
+  for (let guard = 0; guard < 8; guard++) {
+    const next = [];
+    let expanded = false;
+    for (const w of words) {
+      const m = w.match(BRACE_LIST);
+      if (!m) {
+        next.push(w);
+        continue;
+      }
+      expanded = true;
+      for (const alt of m[0].slice(1, -1).split(','))
+        next.push(w.slice(0, m.index) + alt + w.slice(m.index + m[0].length));
+    }
+    words = next;
+    if (words.length > 64) return null;
+    if (!expanded) return words;
+  }
+  return null;
+}
 function shellGlobMatch(seg, name) {
   if (seg === name) return true;
-  if (!/\s/.test(seg) && WILD_GROUP.test(seg)) return true;
+  if (!/\s/.test(seg) && EXT_GROUP.test(seg)) return true;
+  if (!/\s/.test(seg) && BRACE_LIST.test(seg)) {
+    const words = braceWords(seg);
+    return words === null || words.some((w) => shellGlobMatch(w, name));
+  }
   if (!/[*?[]/.test(seg)) return false;
   const re = seg
     .replace(/\[[^\]]*\]/g, '?')
@@ -411,6 +441,7 @@ function shellGlobMatch(seg, name) {
 // sourced file, BASH_ENV, ENV, ZDOTDIR, --rcfile, eval of encoded text), so no gate on the command
 // can be complete. The cost is a false positive on a folder glob over a plain `config.json`.
 const folderMatch = shellGlobMatch;
+let probing = false; // inside the caller's probe, which calls isCredentialFile on literal names
 let cwdNow = null; // the caller's working directory, for a relative path
 let oldDir = null; // the directory before the last `cd`: `cd -`, `$OLDPWD`, `~-`
 const OLDPWD_WORD = /^(\$\{oldpwd\}|\$oldpwd|~-)(?=\/|$)/i;
@@ -432,7 +463,7 @@ export function isCredentialFile(word, cwd = cwdNow) {
       parts.pop();
     else parts.push(part);
   }
-  return CREDENTIAL_TAILS.some((tail) => {
+  const hits = CREDENTIAL_TAILS.filter((tail) => {
     if (parts.length < tail.length) return false;
     const end = parts.slice(-tail.length);
     const last = tail.length - 1;
@@ -440,6 +471,22 @@ export function isCredentialFile(word, cwd = cwdNow) {
       k === last ? shellGlobMatch(end[k], name) : folderMatch(end[k], name),
     );
   });
+  if (hits.length === 0) return false;
+  // A file named in full is a login file. A glob in the last segment is one only when the folder it
+  // reads could hold a login file, which the caller's probe of the disk answers: `*.json` in a
+  // scratch folder cannot expand to a stored login. Without a probe, a folder glob, an unresolved
+  // `$` or a folder the probe cannot judge, the glob stays conservative.
+  const literal = hits.some((tail) => parts.at(-1) === tail.at(-1));
+  if (literal || credentialProbe === null || probing) return true;
+  const slash = raw.lastIndexOf('/');
+  const dir = slash === -1 ? '.' : raw.slice(0, slash) || '/';
+  if (/[*?[{(]/.test(dir)) return true;
+  probing = true;
+  try {
+    return credentialProbe(dir) !== false;
+  } finally {
+    probing = false;
+  }
 }
 // Commands that look at a file without printing what is in it.
 const CREDENTIAL_SAFE = new Set([

@@ -415,6 +415,72 @@ export function isVersionOnlyChange({ filename, status, patch }) {
   );
 }
 
+// ---- copy and dependency classes ----------------------------------------------
+// A copy file is a path under a `copy/` directory (`src/lib/copy/credits.ts`). Copy wins over a
+// payments word in the path: the word names the page the copy is about, not code that moves money.
+// A route handler or an `api/` tree is code wherever it sits, so a folder named `copy` does not
+// make one copy.
+export const isCopyPath = (p) =>
+  /(^|\/)copy\//.test(p) &&
+  !/(^|\/)(app|pages)\/api\/|(^|\/)route\.[cm]?[jt]sx?$/.test(p);
+
+// Lockfiles the gate knows (the same three isGenerated counts as machine-written).
+export const isLockfile = (p) =>
+  /(^|\/)(pnpm-lock\.yaml|package-lock\.json|yarn\.lock)$/.test(p);
+
+// The dependency blocks of a package.json. `scripts`, `name`, `exports`, `engines`, `pnpm` and every
+// other field are not dependency versions.
+const DEPENDENCY_BLOCKS = new Set([
+  'dependencies',
+  'devDependencies',
+  'peerDependencies',
+  'optionalDependencies',
+]);
+const TOP_KEY = /^(?: {2}|\t)"([^"]+)": *(.*)$/;
+const TOP_CLOSE = /^(?: {2}|\t)[}\]],?\s*$/;
+const DEPENDENCY_ENTRY = /^(?: {4}|\t\t)"[^"]+": *"[^"]*",?\s*$/;
+
+// A `package.json` change that only edits entries inside its dependency blocks: every added or
+// removed line is `"name": "version"` at the depth of a dependency entry, and the block the line
+// sits in is one of DEPENDENCY_BLOCKS. A hunk shows only a few lines of context, so the block a
+// hunk starts in is read from the head file, and each hunk is then followed line by line. Anything
+// else (a script, the name, exports, a block opened or closed by the change) returns false, and
+// the file stays classed by its path.
+export function isDependencyFieldsChange(
+  { filename, status, patch },
+  headText,
+) {
+  if (!/(^|\/)package\.json$/.test(filename) || status !== 'modified')
+    return false;
+  const hunks = parsePatch(patch);
+  if (!hunks || typeof headText !== 'string') return false;
+  const head = headText.split('\n');
+  let changed = 0;
+  for (const { newStart, lines } of hunks) {
+    // The block the hunk starts in: the nearest top-level line above its first line.
+    let block = null;
+    for (let i = newStart - 2; i >= 0; i--) {
+      const m = head[i].match(TOP_KEY);
+      if (m) {
+        block = /^[{[]\s*$/.test(m[2]) ? m[1] : null;
+        break;
+      }
+      if (TOP_CLOSE.test(head[i])) break;
+    }
+    for (const { kind, text } of lines) {
+      const top = text.match(TOP_KEY);
+      if (kind !== ' ') {
+        changed++;
+        if (top || TOP_CLOSE.test(text)) return false;
+        if (!DEPENDENCY_ENTRY.test(text) || !DEPENDENCY_BLOCKS.has(block))
+          return false;
+      } else if (top) block = /^[{[]\s*$/.test(top[2]) ? top[1] : null;
+      else if (TOP_CLOSE.test(text)) block = null;
+    }
+  }
+  return changed > 0;
+}
+
 // A PR is doc-only when every file is prose, handoff, or a change shown above to be non-runtime.
 // `nonRuntime` is the set of paths the gate proved so (it needs the API for the head file's text).
 export const isDocOnlyChange = (files, nonRuntime) =>

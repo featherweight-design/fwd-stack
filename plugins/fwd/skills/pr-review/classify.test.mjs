@@ -5,10 +5,13 @@ import assert from 'node:assert/strict';
 import {
   commentOnlyHunks,
   isCommentOnlyChange,
+  isCopyPath,
+  isDependencyFieldsChange,
   isDoc,
   isDocOnly,
   isDocOnlyChange,
   isGenerated,
+  isLockfile,
   isToolingConfig,
   isVersionOnlyChange,
   lineStates,
@@ -487,6 +490,191 @@ test('a carriage return, U+2028 or U+2029 in the patch or the head file is runti
   const patch = ['@@ -1,1 +1,2 @@', ' const a = 1;', '+// note'].join('\n');
   assert.equal(
     isCommentOnlyChange(mjs(patch), 'const a = 1;\n// note\rrun();\n'),
+    false,
+  );
+});
+
+test('a copy path is a file under a copy/ directory, and a route handler is never copy', () => {
+  for (const p of [
+    'src/lib/copy/credits.ts',
+    'src/lib/copy/index.ts',
+    'copy/en.json',
+    'apps/web/src/lib/copy/billing.ts',
+  ])
+    assert.equal(isCopyPath(p), true, p);
+  for (const p of [
+    'src/lib/payments/charge.ts',
+    'src/lib/credits.ts',
+    'src/lib/copyright.ts',
+    'src/app/api/copy/route.ts',
+    'src/app/api/copy/send.ts',
+    'src/routes/copy/route.ts',
+  ])
+    assert.equal(isCopyPath(p), false, p);
+});
+
+test('the lockfiles the gate knows are lockfiles', () => {
+  for (const p of [
+    'pnpm-lock.yaml',
+    'package-lock.json',
+    'yarn.lock',
+    'packages/db/pnpm-lock.yaml',
+  ])
+    assert.equal(isLockfile(p), true, p);
+  for (const p of ['package.json', 'src/lock.ts', 'yarn.lock.md'])
+    assert.equal(isLockfile(p), false, p);
+});
+
+// A package.json as the head file holds it. Lines 6 to 9 are `dependencies`, 10 to 12 `devDependencies`.
+const MANIFEST = [
+  '{',
+  '  "name": "x",',
+  '  "scripts": {',
+  '    "build": "tsc -p ."',
+  '  },',
+  '  "dependencies": {',
+  '    "a": "^1.1.0",',
+  '    "b": "^2.0.0"',
+  '  },',
+  '  "devDependencies": {',
+  '    "c": "^3.1.0"',
+  '  }',
+  '}',
+].join('\n');
+const manifestChange = (patch, extra = {}) => ({
+  filename: 'packages/db/package.json',
+  status: 'modified',
+  patch: patch.join('\n'),
+  ...extra,
+});
+
+test('a package.json change inside the dependency blocks is a dependency change', () => {
+  // The hunk starts in `scripts`, crosses into `dependencies`, and edits one entry.
+  assert.equal(
+    isDependencyFieldsChange(
+      manifestChange([
+        '@@ -4,7 +4,7 @@',
+        '     "build": "tsc -p ."',
+        '   },',
+        '   "dependencies": {',
+        '-    "a": "^1.0.0",',
+        '+    "a": "^1.1.0",',
+        '     "b": "^2.0.0"',
+        '   },',
+        '   "devDependencies": {',
+      ]),
+      MANIFEST,
+    ),
+    true,
+  );
+  // The hunk starts inside `devDependencies`, with no header in view: the head file says where.
+  assert.equal(
+    isDependencyFieldsChange(
+      manifestChange([
+        '@@ -11,3 +11,3 @@',
+        '-    "c": "^3.0.0"',
+        '+    "c": "^3.1.0"',
+        '   }',
+        ' }',
+      ]),
+      MANIFEST,
+    ),
+    true,
+  );
+});
+
+test('a package.json change to a script, the name or any other field stays runtime', () => {
+  assert.equal(
+    isDependencyFieldsChange(
+      manifestChange([
+        '@@ -2,5 +2,5 @@',
+        '   "name": "x",',
+        '   "scripts": {',
+        '-    "build": "tsc"',
+        '+    "build": "tsc -p ."',
+        '   },',
+        '   "dependencies": {',
+      ]),
+      MANIFEST,
+    ),
+    false,
+  );
+  // A script whose value reads like a version is still a script: the block decides.
+  assert.equal(
+    isDependencyFieldsChange(
+      manifestChange([
+        '@@ -3,3 +3,3 @@',
+        '   "scripts": {',
+        '-    "build": "1.0.0"',
+        '+    "build": "tsc -p ."',
+        '   },',
+      ]),
+      MANIFEST,
+    ),
+    false,
+  );
+  // A top-level line changed alongside a dependency edit.
+  assert.equal(
+    isDependencyFieldsChange(
+      manifestChange([
+        '@@ -2,6 +2,6 @@',
+        '-  "name": "y",',
+        '+  "name": "x",',
+        '   "scripts": {',
+        '     "build": "tsc -p ."',
+        '   },',
+        '   "dependencies": {',
+        '-    "a": "^1.0.0",',
+        '+    "a": "^1.1.0",',
+      ]),
+      MANIFEST,
+    ),
+    false,
+  );
+  // A block opened by the change is not an edit to an existing dependency entry.
+  assert.equal(
+    isDependencyFieldsChange(
+      manifestChange([
+        '@@ -9,1 +9,4 @@',
+        '   },',
+        '+  "devDependencies": {',
+        '+    "c": "^3.1.0"',
+        '+  }',
+      ]),
+      MANIFEST,
+    ),
+    false,
+  );
+});
+
+test('a dependency change needs a modified package.json, a patch and the head file', () => {
+  const edit = [
+    '@@ -7,2 +7,2 @@',
+    '-    "a": "^1.0.0",',
+    '+    "a": "^1.1.0",',
+    '     "b": "^2.0.0"',
+  ];
+  assert.equal(isDependencyFieldsChange(manifestChange(edit), MANIFEST), true);
+  assert.equal(isDependencyFieldsChange(manifestChange(edit)), false);
+  assert.equal(
+    isDependencyFieldsChange(
+      manifestChange(edit, { patch: undefined }),
+      MANIFEST,
+    ),
+    false,
+  );
+  assert.equal(
+    isDependencyFieldsChange(
+      manifestChange(edit, { status: 'added' }),
+      MANIFEST,
+    ),
+    false,
+  );
+  assert.equal(
+    isDependencyFieldsChange(
+      manifestChange(edit, { filename: 'packages/db/tsconfig.json' }),
+      MANIFEST,
+    ),
     false,
   );
 });

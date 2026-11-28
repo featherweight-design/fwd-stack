@@ -815,3 +815,50 @@ test('a recursive search over a folder that holds a stored login is refused, wha
   assert.equal(run(call(`grep -rn key ${join(dir, 'src')}`)), '');
   assert.equal(run(call(`rg key ${join(dir, 'src')}`)), '');
 });
+
+test('a brace list that names no login file is not read as a wildcard', () => {
+  // The command a hook denied: the jq filter is a brace list, which read as "may match anything".
+  for (const cmd of [
+    "cd ~/Projects/some-app && gh pr view 873 --repo some-org/some-app --json state,mergeStateStatus,autoMergeRequest,files --jq '{state,mergeStateStatus,auto:(.autoMergeRequest!=null),files:[.files[].path]}'; node ~/.claude/fwd/skills/pr-review/pr-gate.mjs 873 --action merge 2>&1 | tail -8",
+    "gh pr view 873 --repo some-org/some-app --json state,files --jq '{state,files:[.files[].path]}'",
+    'echo {a,b}.txt',
+  ])
+    assert.equal(secretDecision(cmd), null, cmd);
+  // A brace list that does expand to a login file is still refused, nested lists included.
+  for (const cmd of [
+    'cat ~/.netrc{,}',
+    'cat ~/.aws/{credentials,x}',
+    'cat ~/{.aws,x}/credentials',
+    'cat ~/.claude/{a,{.credentials.json,b}}',
+  ])
+    assert.match(secretDecision(cmd) ?? '', /stored login/, cmd);
+});
+
+test('a glob over a folder the probe finds free of login files is allowed; one that holds a login is not', () => {
+  const scratch = mkdtempSync(join(tmpdir(), 'scratch-'));
+  writeFileSync(join(scratch, 'a.json'), '{}');
+  writeFileSync(join(scratch, 'b.json'), '{}');
+  const login = mkdtempSync(join(tmpdir(), 'login-'));
+  writeFileSync(join(login, '.credentials.json'), '{}');
+  const call = (command, cwd) => ({
+    tool_name: 'Bash',
+    cwd,
+    tool_input: { command },
+  });
+  for (const cmd of [
+    `for f in ${scratch}/*.json; do echo $f; done`,
+    `grep -l foo ${scratch}/*.json`,
+    'grep -l foo *.json',
+    'for f in *.json; do wc -c $f; done',
+  ])
+    assert.equal(run(call(cmd, scratch)), '', cmd);
+  for (const cmd of [
+    `grep -l foo ${login}/*.json`,
+    `cat ${login}/.credentials.json`,
+    'for f in *.json; do echo $f; done',
+    'cat .cred*',
+  ])
+    assert.match(run(call(cmd, login)), /"deny"/, cmd);
+  // With no probe (a bare secretDecision call) a glob stays conservative.
+  assert.match(secretDecision('cat *.json') ?? '', /stored login/);
+});
