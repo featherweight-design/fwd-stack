@@ -10,7 +10,10 @@ export type ApiErrorKind =
   | 'rate-limited'
   | 'unavailable'
   | 'network'
-  | 'unexpected';
+  | 'unexpected'
+  /** Raised by the client-side guards, never by the server. */
+  | 'not-ready'
+  | 'unsaved';
 export type ApiError = {
   kind: ApiErrorKind;
   status: number;
@@ -36,6 +39,8 @@ export type ApiOptions = {
   basePath: string;
   paths?: { rows?: string; submit?: string; status?: string };
   fetch?: typeof fetch;
+  /** Per-request limit. A timeout reports as `network`. Default 10 s. */
+  timeoutMs?: number;
 };
 
 const KINDS: Record<number, ApiErrorKind> = {
@@ -63,7 +68,10 @@ async function toError(res: Response): Promise<ApiError> {
   }
   if (kind === 'stale' || kind === 'rejected') {
     try {
-      const body = (await res.json()) as { key?: unknown; reasons?: unknown };
+      const body = JSON.parse(await readCapped(res, MAX_ERROR_BYTES)) as {
+        key?: unknown;
+        reasons?: unknown;
+      };
       if (typeof body.key === 'string') error.key = body.key.slice(0, 200);
       if (Array.isArray(body.reasons)) {
         error.reasons = body.reasons
@@ -76,6 +84,31 @@ async function toError(res: Response): Promise<ApiError> {
     }
   }
   return error;
+}
+
+const MAX_ERROR_BYTES = 64 * 1024;
+
+/** Read at most `max` bytes of a body, then stop. A longer body is cut and so fails to parse. */
+async function readCapped(res: Response, max: number): Promise<string> {
+  const reader = res.body?.getReader();
+  if (!reader) return '';
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  while (total < max) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    total += value.length;
+  }
+  await reader.cancel().catch(() => undefined);
+  const all = new Uint8Array(Math.min(total, max));
+  let at = 0;
+  for (const c of chunks) {
+    const part = c.subarray(0, all.length - at);
+    all.set(part, at);
+    at += part.length;
+  }
+  return new TextDecoder().decode(all);
 }
 
 export const MAX_RETRY_AFTER = 3600;
@@ -132,10 +165,12 @@ export function createApiClient(opts: ApiOptions): ApiClient {
     init: RequestInit,
     parse: (body: unknown) => T | null,
   ): Promise<Result<T>> {
+    const signal = AbortSignal.timeout(opts.timeoutMs ?? 10_000);
     let res: Response;
     try {
       res = await (opts.fetch ?? fetch)(path, {
         credentials: 'same-origin',
+        signal,
         ...init,
       });
     } catch {
@@ -146,7 +181,8 @@ export function createApiClient(opts: ApiOptions): ApiClient {
       const data = parse(await res.json());
       if (data !== null) return { ok: true, data };
     } catch {
-      // fall through
+      // A body that stalled past the deadline is a network failure, not a bad body.
+      if (signal.aborted) return fail({ kind: 'network', status: 0 });
     }
     return fail({ kind: 'unexpected', status: res.status });
   }
@@ -163,7 +199,9 @@ export function createApiClient(opts: ApiOptions): ApiClient {
         {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ edits }),
+          body: JSON.stringify({
+            edits: edits.map(({ key, from, to }) => ({ key, from, to })),
+          }),
         },
         (b) => {
           const branch = (b as { branch?: unknown } | null)?.branch;

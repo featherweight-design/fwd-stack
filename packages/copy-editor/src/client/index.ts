@@ -14,6 +14,7 @@ export {
   createEditStore,
   reconcileEdits,
   type EditStore,
+  type Persistence,
   type StorageLike,
 } from './store.ts';
 export {
@@ -31,7 +32,9 @@ export {
   isTerminal,
   pollStatus,
   retryDelayMs,
+  type PollOptions,
   type StatusPoll,
+  type SubmitOptions,
   type Submission,
   type SubmissionState,
 } from './submission.ts';

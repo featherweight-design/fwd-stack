@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { createEditStore } from '../src/client/store.ts';
 import {
   createApiClient,
   MAX_RETRY_AFTER,
@@ -144,13 +145,21 @@ test('status keeps only http(s) PR links', async () => {
   assert.equal(isTerminal({ state: 'error' }), true);
 });
 
+const KEY = 'test:v1';
+const memStore = () => createEditStore(KEY, { storage: null, events: null });
+const seeded = () => {
+  const store = memStore();
+  store.set('k', 'b', 'a');
+  return store;
+};
+const GO = { rowsReady: true, allowUnsaved: true };
+
 test('useSubmission core blocks a second submit while one is in flight', async () => {
   let release: (r: Response) => void = () => undefined;
   const s = stub(() => new Promise<Response>((r) => void (release = r)));
-  const sub = createSubmission(client(s));
-  const edits = [{ key: 'k', from: 'a', to: 'b' }];
-  const first = sub.submit(edits);
-  assert.equal(await sub.submit(edits), false);
+  const sub = createSubmission(client(s), seeded());
+  const first = sub.submit(GO);
+  assert.equal(await sub.submit(GO), false);
   assert.equal(s.calls.length, 1);
   assert.equal(sub.getState().phase, 'submitting');
   release(Response.json({ branch: 'copy-edit/1-a' }, { status: 202 }));
@@ -161,12 +170,61 @@ test('useSubmission core blocks a second submit while one is in flight', async (
   });
 });
 
+test('an accepted submit clears the sent edits, so a second submit sends nothing', async () => {
+  const store = seeded();
+  const s = stub(() =>
+    Response.json({ branch: 'copy-edit/1-a' }, { status: 202 }),
+  );
+  const sub = createSubmission(client(s), store);
+  assert.equal(await sub.submit(GO), true);
+  assert.deepEqual(store.entries(), []);
+  assert.equal(await sub.submit(GO), false);
+  assert.equal(s.calls.length, 1);
+});
+
+test('an edit changed during the request is kept', async () => {
+  const store = seeded();
+  const sub = createSubmission(
+    client(
+      stub(() => {
+        store.set('k', 'again', 'a');
+        return Response.json({ branch: 'copy-edit/1-a' }, { status: 202 });
+      }),
+    ),
+    store,
+  );
+  await sub.submit(GO);
+  assert.deepEqual(store.entries(), [{ key: 'k', from: 'a', to: 'again' }]);
+});
+
+test('a failed submit keeps the edits', async () => {
+  const store = seeded();
+  const sub = createSubmission(
+    client(stub(() => new Response(null, { status: 503 }))),
+    store,
+  );
+  assert.equal(await sub.submit(GO), false);
+  assert.equal(store.entries().length, 1);
+});
+
+test('submit is refused before any request unless rows are ready and edits are saved', async () => {
+  const s = stub(() => Response.json({ branch: 'b' }, { status: 202 }));
+  const sub = createSubmission(client(s), seeded());
+  assert.equal(await sub.submit({ rowsReady: false }), false);
+  let st = sub.getState();
+  assert.ok(st.phase === 'error' && st.error.kind === 'not-ready');
+  assert.equal(await sub.submit({ rowsReady: true }), false);
+  st = sub.getState();
+  assert.ok(st.phase === 'error' && st.error.kind === 'unsaved');
+  assert.equal(s.calls.length, 0);
+});
+
 test('submission surfaces 409 as stale and 429 retry time', async () => {
-  const edits = [{ key: 'k', from: 'a', to: 'b' }];
   const stale = createSubmission(
     client(stub(() => Response.json({ key: 'k' }, { status: 409 }))),
+    seeded(),
   );
-  await stale.submit(edits);
+  await stale.submit(GO);
   const st = stale.getState();
   assert.ok(
     st.phase === 'error' && st.error.kind === 'stale' && st.error.key === 'k',
@@ -178,11 +236,68 @@ test('submission surfaces 409 as stale and 429 retry time', async () => {
           new Response(null, { status: 429, headers: { 'retry-after': '30' } }),
       ),
     ),
+    seeded(),
   );
-  await limited.submit(edits);
+  await limited.submit(GO);
   const lt = limited.getState();
   assert.ok(lt.phase === 'error' && lt.error.retryAfter === 30);
-  assert.equal(await limited.submit([]), false);
+  assert.equal(
+    await createSubmission(client(stub(() => run())), memStore()).submit(GO),
+    false,
+  );
+});
+
+test('the request body holds only key, from and to', async () => {
+  const s = stub(() => Response.json({ branch: 'b' }, { status: 202 }));
+  const extra = { key: 'k', from: 'a', to: 'b', admin: true } as never;
+  await client(s).submit([extra]);
+  assert.deepEqual(JSON.parse(s.calls[0]!.init.body as string), {
+    edits: [{ key: 'k', from: 'a', to: 'b' }],
+  });
+});
+
+test('a request that hangs times out as a network error and submit recovers', async () => {
+  const hang = ((_: string, init: RequestInit) =>
+    new Promise((_res, rej) =>
+      init.signal?.addEventListener('abort', () => rej(new Error('aborted'))),
+    )) as unknown as typeof fetch;
+  // AbortSignal.timeout does not keep the loop alive; this does, so the test cannot exit early.
+  const keep = setTimeout(() => undefined, 5000);
+  const c = createApiClient({ basePath: '/x', fetch: hang, timeoutMs: 10 });
+  const sub = createSubmission(c, seeded());
+  assert.equal(await sub.submit(GO), false);
+  const st = sub.getState();
+  assert.ok(st.phase === 'error' && st.error.kind === 'network');
+  assert.equal(await sub.submit(GO), false);
+  assert.equal(sub.getState().phase, 'error');
+  clearTimeout(keep);
+});
+
+test('an error body is read only up to a cap', async () => {
+  const big = JSON.stringify({ key: 'k', reasons: ['x'.repeat(200_000)] });
+  const res = await client(
+    stub(() => new Response(big, { status: 422 })),
+  ).submit([{ key: 'k', from: 'a', to: 'b' }]);
+  assert.ok(!res.ok && res.error.kind === 'rejected');
+  assert.equal(res.error.key, undefined);
+  assert.equal(res.error.reasons, undefined);
+});
+
+test('poll ends in timeout at the wall-clock deadline', async () => {
+  let t = 0;
+  const seen: StatusPoll[] = [];
+  await new Promise<void>((resolve) => {
+    pollStatus(
+      client(stub(() => run())),
+      'b',
+      (p) => {
+        seen.push(p);
+        if (p.phase === 'timeout') resolve();
+      },
+      { intervalMs: 0, deadlineMs: 100, now: () => (t += 40) },
+    );
+  });
+  assert.deepEqual(seen.at(-1), { phase: 'timeout' });
 });
 
 test('Retry-After: digits only, HTTP date, clamped, bad forms refused', () => {

@@ -51,7 +51,7 @@ test('scan finds text nodes, fills and attributes', () => {
       ['attr', 'ph'],
     ],
   );
-  assert.deepEqual(hits[1]!.values, { name: 'Ada' });
+  assert.deepEqual({ ...hits[1]!.values }, { name: 'Ada' });
 });
 
 test('scan skips nodes inside data-copy-editor-exempt', () => {

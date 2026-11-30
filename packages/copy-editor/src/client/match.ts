@@ -20,6 +20,8 @@ function compile(row: CopyString): Filled | null {
   }
   if (names.length === 0) return null;
   lits.push(row.text.slice(last));
+  // Only placeholders: it would match every string, so it matches by exact text only.
+  if (lits.every((l) => l === '')) return null;
   return { row, lits, names };
 }
 
@@ -35,7 +37,7 @@ function fillValues(
   const first = lits[0]!;
   const last = lits[lits.length - 1]!;
   if (!dom.startsWith(first) || !dom.endsWith(last)) return null;
-  const values: Record<string, string> = {};
+  const values = Object.create(null) as Record<string, string>;
   const put = (name: string, v: string): boolean => {
     if (Object.hasOwn(values, name) && values[name] !== v) return false;
     values[name] = v;
@@ -66,15 +68,41 @@ export function createMatcher(rows: CopyString[]): Matcher {
     if (list) list.push(row);
     else exact.set(row.text, [row]);
   }
-  const filled = rows.flatMap((row) => {
-    const c = compile(row);
-    return c ? [c] : [];
-  });
+  // A candidate must start with its first literal or end with its last, so index on those
+  // characters and test only the rows a string can match.
+  const byStart = new Map<string, Filled[]>();
+  const byEnd = new Map<string, Filled[]>();
+  const rest: Filled[] = [];
+  const add = (m: Map<string, Filled[]>, ch: string, f: Filled): void => {
+    const list = m.get(ch);
+    if (list) list.push(f);
+    else m.set(ch, [f]);
+  };
+  for (const row of rows) {
+    const f = compile(row);
+    if (!f) continue;
+    const head = f.lits[0]!;
+    const tail = f.lits[f.lits.length - 1]!;
+    if (head) add(byStart, head[0]!, f);
+    else if (tail) add(byEnd, tail[tail.length - 1]!, f);
+    else rest.push(f);
+  }
   return (dom) => {
     const hit = exact.get(dom);
-    if (hit) return hit.length === 1 ? { row: hit[0]!, values: {} } : null;
+    if (hit)
+      return hit.length === 1
+        ? {
+            row: hit[0]!,
+            values: Object.create(null) as Record<string, string>,
+          }
+        : null;
     const found: Match[] = [];
-    for (const f of filled) {
+    const candidates = [
+      ...(byStart.get(dom[0] ?? '') ?? []),
+      ...(byEnd.get(dom[dom.length - 1] ?? '') ?? []),
+      ...rest,
+    ];
+    for (const f of candidates) {
       const values = fillValues(dom, f);
       if (values) found.push({ row: f.row, values });
     }
@@ -82,15 +110,43 @@ export function createMatcher(rows: CopyString[]): Matcher {
   };
 }
 
-const cache = new WeakMap<CopyString[], Matcher>();
+/** The unindexed reference the indexed matcher must agree with. Exported for tests. */
+export function matchNaive(dom: string, rows: CopyString[]): Match | null {
+  const exactHits = rows.filter((r) => r.text === dom);
+  if (exactHits.length > 0) {
+    return exactHits.length === 1
+      ? {
+          row: exactHits[0]!,
+          values: Object.create(null) as Record<string, string>,
+        }
+      : null;
+  }
+  const found: Match[] = [];
+  for (const row of rows) {
+    const f = compile(row);
+    const values = f && fillValues(dom, f);
+    if (f && values) found.push({ row, values });
+  }
+  return found.length === 1 ? found[0]! : null;
+}
 
-/** One matcher per rows array, so repeated calls do not rebuild the index. */
+const cache = new WeakMap<CopyString[], Matcher>();
+let last: { key: string; matcher: Matcher } | null = null;
+
+/**
+ * One matcher per rows array, and the latest one is also reused for an equal copy of the rows
+ * (such as a re-fetch that returned the same copy), so the index is not rebuilt per call.
+ */
 export function matcherFor(rows: CopyString[]): Matcher {
   let m = cache.get(rows);
-  if (!m) {
+  if (m) return m;
+  const key = JSON.stringify(rows);
+  if (last?.key === key) m = last.matcher;
+  else {
     m = createMatcher(rows);
-    cache.set(rows, m);
+    last = { key, matcher: m };
   }
+  cache.set(rows, m);
   return m;
 }
 

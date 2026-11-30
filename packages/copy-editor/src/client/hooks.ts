@@ -1,8 +1,19 @@
-import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import type { CopyString } from '../core/types.ts';
 import type { ApiClient, ApiError } from './api.ts';
 import type { EditStore } from './store.ts';
-import { createSubmission, pollStatus, type StatusPoll } from './submission.ts';
+import {
+  createSubmission,
+  pollStatus,
+  type PollOptions,
+  type StatusPoll,
+} from './submission.ts';
 
 export type RowsState =
   | { status: 'loading' }
@@ -30,24 +41,40 @@ export function useRows(client: ApiClient): RowsState {
   return state;
 }
 
-export function useSubmit(client: ApiClient) {
-  const submission = useMemo(() => createSubmission(client), [client]);
+/**
+ * Submit the store's pending edits. Refused unless `rows` is `ready`: the host must not mount the
+ * tray when rows are `hidden`, `loading` or `error`.
+ */
+export function useSubmit(
+  client: ApiClient,
+  store: EditStore,
+  rows: RowsState,
+) {
+  const submission = useMemo(
+    () => createSubmission(client, store),
+    [client, store],
+  );
   const state = useSyncExternalStore(
     submission.subscribe,
     submission.getState,
     submission.getState,
   );
-  return { state, submit: submission.submit, reset: submission.reset };
+  const rowsReady = rows.status === 'ready';
+  const submit = useCallback(
+    (allowUnsaved = false) => submission.submit({ rowsReady, allowUnsaved }),
+    [submission, rowsReady],
+  );
+  return { state, submit, reset: submission.reset };
 }
 
 /** Poll the status of a submitted branch. See `pollStatus` for retry and timeout rules. */
 export function useStatus(
   client: ApiClient,
   branch: string | null,
-  opts: { intervalMs?: number; maxPolls?: number; maxFailures?: number } = {},
+  opts: PollOptions = {},
 ): StatusPoll | null {
   const [value, setValue] = useState<StatusPoll | null>(null);
-  const { intervalMs, maxPolls, maxFailures } = opts;
+  const { intervalMs, maxPolls, maxFailures, deadlineMs, now } = opts;
   useEffect(() => {
     setValue(null);
     if (!branch) return;
@@ -55,8 +82,10 @@ export function useStatus(
       ...(intervalMs !== undefined && { intervalMs }),
       ...(maxPolls !== undefined && { maxPolls }),
       ...(maxFailures !== undefined && { maxFailures }),
+      ...(deadlineMs !== undefined && { deadlineMs }),
+      ...(now !== undefined && { now }),
     });
-  }, [client, branch, intervalMs, maxPolls, maxFailures]);
+  }, [client, branch, intervalMs, maxPolls, maxFailures, deadlineMs, now]);
   return value;
 }
 
