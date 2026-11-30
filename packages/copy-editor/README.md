@@ -86,23 +86,37 @@ Status: answers are reused per branch for 5s so polling does not burn the token'
 
 `workflow/copy-edit-import.yml` and `workflow/import-wrapper.mjs` are files you copy, not code you import. The server only dispatches the workflow; the workflow does the commit path.
 
+Two jobs run on two runners:
+
+- `import` runs your host module and writes a patch. It never receives the PR token, so code that runs there (your module, a dependency, an install script) cannot read it. That is the guarantee; the wrapper does not try to hide a token from code that has it.
+- `publish` makes a fresh checkout, executes nothing from `import`, re-validates the patch, applies it, commits only the validated paths, pushes and opens the PR. It is the only job with the token.
+
 Adopt it:
 
 1. Copy `copy-edit-import.yml` to `.github/workflows/` and `import-wrapper.mjs` to `.github/copy-editor/`. The file name must match `target.workflowFile` in your host.
-2. Set the parameters at the top of the file: `BASE_BRANCH` (the default branch, equal to `target.baseBranch`), `IMPORT_COMMAND` or `HOST_MODULE`, and the install step your import needs.
-3. Create a separate token secret and put its name on the `PR_TOKEN` line (the template uses `COPY_EDITOR_PR_TOKEN`). A pull request opened with the built-in `GITHUB_TOKEN` does not start other workflows, so CI would not run on it. The token needs contents write and pull requests write on this repository, nothing more. You set its value by hand. Keep it separate from the server's dispatch token (`tokenEnvName`), which needs only actions write.
-4. Protect the default branch (required reviews and required CI). The workflow opens a pull request and never merges.
+2. Set the parameters at the top of the file. Each `REPLACE_ME` fails the first step of both jobs until you change it: `NODE_VERSION`, `HOST_MODULE` and `COPY_PATHS`. `BASE_BRANCH` must equal the default branch and `target.baseBranch`. Replace the `Install dependencies` step (it fails until you do).
+3. `HOST_MODULE` is a path to an ES module in your repo that exports `listStrings`, `validate` and `applyEdits` (default export object or named exports). The wrapper fails closed if any is missing or the module cannot load.
+4. `COPY_PATHS` is a comma or newline separated list of globs (`*` is one segment, `**` crosses segments) naming the only files an edit may change, for example `src/copy/**/*.ts`.
+5. Create a separate token secret and put its name on the `PR_TOKEN` line (the template uses `COPY_EDITOR_PR_TOKEN`). A pull request opened with the built-in `GITHUB_TOKEN` does not start other workflows, so CI would not run on it. The token needs contents write and pull requests write on this repository, nothing more. You set its value by hand. Keep it separate from the server's dispatch token (`tokenEnvName`), which needs only actions write.
+6. Protect the default branch (required reviews and required CI). The workflow opens a pull request and never merges.
 
-The import step either runs `IMPORT_COMMAND` (a shell command, set by you in the file, that reads the edit list from the JSON file named by `COPY_EDITS_FILE`) or, when `HOST_MODULE` names a module whose default export has `listStrings`, `validate` and `applyEdits`, calls `applyEdits` in process. With a host module the wrapper first re-checks every edit against the checked-out rows (unknown key, read-only, stale, rules). Without one it checks shape and limits only.
+How the re-check works. Before it applies anything, the import job calls your `listStrings` on the checked-out base and, for every dispatched edit, refuses an unknown key, a read-only row, a stale `from` (it must equal the live `text`), an edit that changes nothing, and any `validate` result that is not an empty array. So a dispatch that skipped the server, or a row that changed since the editor loaded it, is refused. Your module can build its rows with the same code the server uses.
 
-What the template guarantees:
+What the wrapper checks, and fails closed on:
 
-- Inputs and secrets reach scripts only through `env:`. `run-name: copy-edit ${{ inputs.branch }}` is the one interpolation. It is a label, and the branch is checked against `^copy-edit/[0-9a-z-]+$` by the server and again by the wrapper. The server finds the run by that title, so do not change it.
-- The first step fails unless the run is on the default branch.
-- Permissions are `contents: read`. Actions are pinned by full commit SHA; re-pin from the release tag when you update.
-- Only fetch, push and `gh pr create` get the token. The import step and a host module run with an allowlisted environment (`PATH`, `HOME`, locale, `TZ`, `CI`, `TMPDIR`, `RUNNER_TEMP`) plus `COPY_EDITS_FILE` and `COPY_BRANCH`. If your import needs another variable, extend the allowlist in the wrapper by name.
-- The wrapper fails closed on a bad branch, bad shape, duplicate keys, more than 1,000 edits, a key over 200 characters, text over 20,000 characters, or an input over 65,535 characters. Adjust `LIMITS` in your copy if you need to.
-- The branch is pushed and the pull request opened as the last wrapper step, so `status` finds the `pr` state as soon as the run ends. The title is `copy-edit: N edits (<branch>)`; the body lists the branch, the count and sanitized keys. Edit text is never in the title or body.
-- No change in the working tree means no pull request.
+- Branch: `^copy-edit/[0-9a-z-]{1,80}$`, the same pattern the server generates and checks. A test keeps the two equal.
+- Edits: a JSON array of objects with exactly `key`, `from`, `to` as strings; no duplicate keys; at most 1,000 edits; keys up to 200 characters with no control characters, no leading `/` and no `..` segment in the file part (spaces are allowed because property names are copied as written); text up to 20,000 characters; input up to 65,535 characters.
+- Patch (checked in both jobs): made by `git diff --binary --no-renames`. Refused: renames, copies, mode changes, executable files, symlinks, submodules, binary patches, quoted or odd paths, more than 500 files, over 5 MiB, any path outside `COPY_PATHS`, and any path with a segment starting `.git` (so `.git`, `.github`, `.gitattributes`, `.gitmodules`). Paths may use only letters, digits and `_ . / @ -`.
+- Publish: after `git apply` the staged paths must equal the validated list exactly. Commit and push ignore repo hooks and git config (`core.hooksPath=/dev/null`, `--no-verify`, `GIT_CONFIG_GLOBAL=/dev/null`) and push to an explicit `https://github.com/<repo>.git` URL. The token reaches git through an environment header and `gh` through `GH_TOKEN`, never an argument.
+- Child processes get an allowlisted environment (`PATH`, `HOME`, locale, `TZ`, `CI`, `TMPDIR`, `RUNNER_TEMP`). They run with a 10 minute timeout and are killed after it. Their stderr is never captured, so an error carries only the command and exit code or signal.
+
+Other notes:
+
+- `run-name: copy-edit ${{ inputs.branch }}` is the one interpolation of an input outside `env:` (the concurrency group is the other, a label). The server finds the run by that title, so do not change it.
+- Concurrency is one group per branch with no cancelling. A single shared group would let GitHub drop a queued run when a newer one arrives. Each dispatch has its own branch, so runs never block each other.
+- Status reads up to three pages of 100 runs, so the run is found even on a busy repository. A cancelled run reports `failed`.
+- The PR is opened by the last step of the `publish` job, so `status` finds the `pr` state as soon as the run ends.
+- Actions are pinned by full commit SHA; re-pin from the release tag when you update.
+- No change in the working tree means no patch and no pull request.
 
 Do not add `pull_request_target`, or a `workflow_run` trigger that runs fork code, to this workflow.

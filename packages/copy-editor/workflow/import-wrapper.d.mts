@@ -1,47 +1,81 @@
 import type { CopyHost, SubmittedEdit } from '../src/core/types.ts';
 
 export const BRANCH_PATTERN: RegExp;
-export const LIMITS: {
+export type Limits = {
   maxInputChars: number;
   maxEdits: number;
   maxKeyChars: number;
   maxTextChars: number;
+  maxPatchBytes: number;
+  maxFiles: number;
+  timeoutMs: number;
+  maxStdoutBytes: number;
 };
+export const LIMITS: Limits;
 export class WrapperError extends Error {}
-export function safe(value: unknown, max: number): string;
-export function childEnv(
-  env: Record<string, string | undefined>,
-): Record<string, string>;
-export function scrubEnv(env: Record<string, string | undefined>): void;
-export function parseEdits(
-  editsJson: unknown,
-  limits?: typeof LIMITS,
-): SubmittedEdit[];
-export function checkRows(
-  edits: SubmittedEdit[],
-  host: Pick<CopyHost, 'listStrings' | 'validate'>,
-): Promise<void>;
-export function prText(input: {
-  branch: string;
-  actor: string;
-  edits: SubmittedEdit[];
-}): { title: string; body: string };
+export type Env = Record<string, string | undefined>;
 export type Runner = (
   cmd: string,
   args: string[],
   env: Record<string, string>,
 ) => Promise<string>;
-export function runImport(opts: {
+export type WrapperHost = Pick<
+  CopyHost,
+  'listStrings' | 'validate' | 'applyEdits'
+>;
+
+export function safe(value: unknown, max: number): string;
+export function childEnv(env: Env): Record<string, string>;
+export function checkKey(key: unknown, limits?: Limits): void;
+export function parseEdits(
+  editsJson: unknown,
+  limits?: Limits,
+): SubmittedEdit[];
+export function checkRows(
+  edits: SubmittedEdit[],
+  host: Pick<CopyHost, 'listStrings' | 'validate'>,
+): Promise<void>;
+export function loadHost(
+  modulePath: unknown,
+  importer?: (url: string) => Promise<unknown>,
+): Promise<WrapperHost>;
+export function prText(input: {
+  branch: string;
+  actor: string;
+  edits: SubmittedEdit[];
+}): { title: string; body: string };
+export function parseCopyPaths(value: unknown): RegExp[];
+export function pathAllowed(path: string, globs: RegExp[]): boolean;
+export function parsePatch(
+  text: unknown,
+  copyPaths: unknown,
+  limits?: Limits,
+): string[];
+export function runImportStep(opts: {
+  editsJson: unknown;
+  branch: unknown;
+  baseBranch: unknown;
+  copyPaths: unknown;
+  patchOut: unknown;
+  host: Partial<WrapperHost>;
+  run: Runner;
+  env?: Env;
+  limits?: Limits;
+}): Promise<{ changed: boolean }>;
+export function runPublishStep(opts: {
   editsJson: unknown;
   branch: unknown;
   baseBranch: unknown;
   repo: unknown;
   actor: unknown;
   token: unknown;
-  host?: Partial<Pick<CopyHost, 'applyEdits' | 'validate' | 'listStrings'>>;
-  importCommand?: string;
+  copyPaths: unknown;
+  patchFile: unknown;
   run: Runner;
-  env?: Record<string, string | undefined>;
-  limits?: typeof LIMITS;
-  tmpDir?: string;
+  env?: Env;
+  limits?: Limits;
 }): Promise<{ changed: boolean }>;
+export function execRunner(options?: {
+  timeoutMs?: number;
+  maxStdoutBytes?: number;
+}): Runner;

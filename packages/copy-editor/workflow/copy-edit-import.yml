@@ -2,18 +2,24 @@
 # (for example .github/copy-editor/import-wrapper.mjs). Edit the values marked PARAMETER.
 #
 # The server dispatches this workflow with three inputs: `edits` (a JSON array), `branch` and
-# `actor`. The workflow applies the edits on a new branch and opens a pull request.
+# `actor`. Two jobs run, on two separate runners.
+#
+#   import   Runs your host module (applyEdits) and writes a patch. It NEVER receives the PR token,
+#            so code that runs here, yours or a dependency's, cannot read it.
+#   publish  Fresh checkout, no code from the import job is executed. It re-validates the patch
+#            against COPY_PATHS, applies it, commits only those paths, pushes and opens the PR.
+#            This is the only job that has the token.
 #
 # Rules this file keeps. Do not loosen them.
 # - Inputs and secrets reach scripts only through `env:`. No `${{ }}` appears inside a `run:` body.
-#   The one interpolation of an input is `run-name`, which is a label and never reaches a shell.
-#   The branch is checked against a fixed pattern by the server and again by the wrapper.
-# - The first step fails unless the run is on the default branch, so a dispatch on another ref
-#   cannot run edited workflow code with the token.
+#   The one interpolation of an input outside `env:` is `run-name` (and the concurrency group), which
+#   are labels and never reach a shell. The branch is checked against a fixed pattern by the server
+#   and again by the wrapper.
+# - The first step of each job fails unless the run is on the default branch and on BASE_BRANCH, and
+#   fails while any parameter still says REPLACE_ME.
 # - The pull request is opened with a separate token (PARAMETER: the secret name below). A pull
 #   request opened with the built-in GITHUB_TOKEN does not start other workflows, so CI would not
 #   run on it. The token needs contents write and pull requests write on this repository only.
-# - Only the fetch, push and `gh pr create` commands get the token. The import step runs without it.
 # - Actions are pinned to a full commit SHA. Re-pin by looking up the SHA of the release tag.
 # - Never add `pull_request_target`, or a `workflow_run` trigger that runs code from a fork.
 #
@@ -41,32 +47,45 @@ on:
 permissions:
   contents: read
 
+# One group per branch. A single shared group would let GitHub drop a queued run when another
+# arrives. Each dispatch has its own branch, so runs never wait on each other.
 concurrency:
-  group: copy-edit-import
+  group: copy-edit-import-${{ inputs.branch }}
   cancel-in-progress: false
 
 env:
-  # PARAMETER: the base branch. Must match `target.baseBranch` in the host and the default branch.
+  # PARAMETER: the base branch. Must be the default branch and equal `target.baseBranch` in the host.
   BASE_BRANCH: main
-  # PARAMETER: the import command. It reads the edit list from the file named by COPY_EDITS_FILE.
-  # Leave empty when the wrapper loads a host module with applyEdits (set HOST_MODULE below).
-  IMPORT_COMMAND: pnpm run copy-editor:import
-  # PARAMETER: optional path to a module whose default export has listStrings, validate and
-  # applyEdits. When set, the wrapper re-checks every edit against the rows before applying.
-  HOST_MODULE: ''
+  # PARAMETER: Node version for both jobs, for example 24.
+  NODE_VERSION: REPLACE_ME
+  # PARAMETER: path to a module in your repo that exports listStrings, validate and applyEdits.
+  HOST_MODULE: REPLACE_ME
+  # PARAMETER: globs, comma or newline separated, of the files an edit may change. `*` is one path
+  # segment, `**` crosses segments. Anything else in the patch is refused.
+  COPY_PATHS: REPLACE_ME
 
 jobs:
   import:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      changed: ${{ steps.import.outputs.changed }}
     steps:
-      - name: Require the default branch
+      - name: Require the default branch and set parameters
         env:
           REF: ${{ github.ref }}
-          DEFAULT_REF: refs/heads/${{ github.event.repository.default_branch }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
-          if [ "$REF" != "$DEFAULT_REF" ]; then
-            echo "Refusing to run on $REF" >&2
+          case "$BASE_BRANCH$NODE_VERSION$HOST_MODULE$COPY_PATHS" in
+            *REPLACE_ME*)
+              echo "Set every REPLACE_ME parameter at the top of this workflow" >&2
+              exit 1
+              ;;
+          esac
+          if [ "$REF" != "refs/heads/$BASE_BRANCH" ] || [ "$REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
+            echo "Refusing to run on $REF: BASE_BRANCH must equal the default branch" >&2
             exit 1
           fi
 
@@ -79,17 +98,77 @@ jobs:
       # Pin note: this is actions/setup-node v7.1.0.
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
-          node-version-file: .nvmrc
+          node-version: ${{ env.NODE_VERSION }}
 
-      # PARAMETER: add the install your import command needs (for example pnpm install
-      # --frozen-lockfile) here. It runs without the PR token.
+      # PARAMETER: replace this step with the install your host module needs (for example
+      # pnpm install --frozen-lockfile). It fails until you do, so it cannot be skipped by mistake.
+      - name: Install dependencies
+        run: |
+          echo "Replace this step with your install command" >&2
+          exit 1
 
-      - name: Apply edits and open the pull request
+      - name: Check and apply edits, write a patch
+        id: import
+        env:
+          EDITS: ${{ inputs.edits }}
+          BRANCH: ${{ inputs.branch }}
+          PATCH_OUT: ${{ runner.temp }}/copy-edit/copy-edit.patch
+        run: node .github/copy-editor/import-wrapper.mjs import
+
+      # Pin note: this is actions/upload-artifact v7.0.2.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: copy-edit-patch
+          path: ${{ runner.temp }}/copy-edit/copy-edit.patch
+          if-no-files-found: ignore
+          retention-days: 1
+
+  publish:
+    needs: import
+    if: needs.import.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Require the default branch and set parameters
+        env:
+          REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          case "$BASE_BRANCH$NODE_VERSION$HOST_MODULE$COPY_PATHS" in
+            *REPLACE_ME*)
+              echo "Set every REPLACE_ME parameter at the top of this workflow" >&2
+              exit 1
+              ;;
+          esac
+          if [ "$REF" != "refs/heads/$BASE_BRANCH" ] || [ "$REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
+            echo "Refusing to run on $REF: BASE_BRANCH must equal the default branch" >&2
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      # Pin note: this is actions/download-artifact v8.0.2.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: copy-edit-patch
+          path: ${{ runner.temp }}/copy-edit-in
+
+      - name: Validate the patch and open the pull request
         env:
           EDITS: ${{ inputs.edits }}
           BRANCH: ${{ inputs.branch }}
           ACTOR: ${{ inputs.actor }}
           GITHUB_REPOSITORY: ${{ github.repository }}
+          PATCH_FILE: ${{ runner.temp }}/copy-edit-in/copy-edit.patch
           # PARAMETER: rename COPY_EDITOR_PR_TOKEN to your secret.
           PR_TOKEN: ${{ secrets.COPY_EDITOR_PR_TOKEN }}
-        run: node .github/copy-editor/import-wrapper.mjs
+        run: node .github/copy-editor/import-wrapper.mjs publish
