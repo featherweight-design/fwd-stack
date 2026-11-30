@@ -1066,6 +1066,38 @@ test('real git: a valid patch is applied, committed on the branch and pushed', a
   );
 });
 
+const verbatimPatch = (added: string[]) =>
+  [
+    'diff --git a/copy/a.ts b/copy/a.ts',
+    'index 1111111..2222222 100644',
+    '--- a/copy/a.ts',
+    '+++ b/copy/a.ts',
+    `@@ -1 +1,${added.length} @@`,
+    '-old',
+    ...added.map((l) => `+${l}`),
+    '',
+  ].join('\n');
+
+test('real git: shell metacharacters in edit text are written verbatim', async () => {
+  const { dir, run } = await realRepo();
+  const line = `$(x) \`y\`; "q" 'r' | & > <`;
+  const res = await runPublishStep(
+    await realOpts(dir, run, verbatimPatch([line])),
+  );
+  assert.deepEqual(res, { changed: true });
+  assert.equal(await readFile(join(dir, 'copy/a.ts'), 'utf8'), `${line}\n`);
+});
+
+test('real git: newlines and backticks in edit text are written verbatim', async () => {
+  const { dir, run } = await realRepo();
+  const lines = ['first `a`', '```', 'third ${y} $(z)'];
+  await runPublishStep(await realOpts(dir, run, verbatimPatch(lines)));
+  assert.equal(
+    await readFile(join(dir, 'copy/a.ts'), 'utf8'),
+    `${lines.join('\n')}\n`,
+  );
+});
+
 const NO_NL = '\\ No newline at end of file';
 
 function commitAll(dir: string, message: string) {

@@ -20,6 +20,15 @@
 
 **Review Focus:** see the Review Focus section.
 
+**As merged (layout notes, the package README is the reference):**
+
+- There is no `src/client/engine/` folder. The engine files sit directly in `src/client/`: `api.ts`, `dom.ts`, `fill.ts`, `hooks.ts`, `match.ts`, `scan.ts`, `store.ts`, `strings.ts`, `submission.ts`.
+- There is no `ui/buttons.tsx`. `CloseButton` lives in `ui/chrome.tsx`.
+- The matcher is `client/match.ts`, not a UI file.
+- `useSubmit(client, store, rows)` sends the store's pending edits and is refused until rows are ready.
+- The workflow wrapper exports `runImportStep` and `runPublishStep`.
+- The walker scans `export const` only, and reports the wider read-only set (references, spreads, accessors, methods, computed keys); numeric, boolean and null leaves are skipped without a row.
+
 ## Design
 
 Decisions recorded 2026-11-30 (owner approved the package).

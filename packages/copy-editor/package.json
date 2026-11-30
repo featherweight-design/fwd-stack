@@ -6,6 +6,8 @@
   "type": "module",
   "files": [
     "src",
+    "workflow",
+    "e2e",
     "README.md"
   ],
   "exports": {

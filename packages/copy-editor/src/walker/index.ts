@@ -159,6 +159,7 @@ export async function walkCopy(config: WalkerConfig): Promise<CopyString[]> {
       }
       for (const decl of stmt.declarationList.declarations) {
         if (
+          !(stmt.declarationList.flags & ts.NodeFlags.Const) ||
           !ts.isIdentifier(decl.name) ||
           !decl.initializer ||
           !include.test(decl.name.text)
