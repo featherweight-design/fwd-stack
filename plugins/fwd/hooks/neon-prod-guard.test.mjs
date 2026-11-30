@@ -53,3 +53,18 @@ test('the hook passes the configured read-only computes to the guard', () => {
   assert.match(run(cfg, read()), /ep-ro/);
   assert.equal(run(cfg, read('ep-ro')), '');
 });
+
+test('the replica rule is per branch: an unmapped protected branch gets the text checks', () => {
+  const cfg = JSON.stringify({
+    neon: {
+      protected: { 'br-prod': 'production', 'br-stg': 'staging' },
+      readOnlyCompute: { 'br-prod': 'ep-ro' },
+    },
+  });
+  const sql = (branch_id, text) => ({
+    tool_name: 'mcp__neon__run_sql',
+    tool_input: { branch_id, sql: text },
+  });
+  assert.equal(run(cfg, sql('br-stg', 'select 1')), '');
+  assert.match(run(cfg, sql('br-stg', 'delete from x')), /one read statement/);
+});

@@ -278,7 +278,7 @@ test('a mapped protected branch must be read through its read-only compute', () 
     /one read statement/,
   );
   // With computes mapped, a protected run_sql that cannot be matched to one is denied: no branch,
-  // a branch named by an alias, a call naming only an endpoint, or an unmapped protected branch.
+  // a branch named by an alias, or a call naming only an endpoint.
   for (const args of [
     { sql: 'select 1' },
     { branch_id: 'main', sql: 'select 1' },
@@ -290,14 +290,15 @@ test('a mapped protected branch must be read through its read-only compute', () 
       /read-only compute/,
       JSON.stringify(args),
     );
-  assert.match(
+  // A protected branch with no mapped compute falls back to the text checks.
+  assert.equal(
     neonDecision(
       'run_sql',
       { branch_id: 'br-stage', sql: 'select 1' },
       { 'br-stage': 'staging' },
       opts,
     ),
-    /read-only compute/,
+    null,
   );
   // An unprotected branch is not affected.
   assert.equal(
@@ -320,6 +321,191 @@ test('a mapped protected branch must be read through its read-only compute', () 
       },
       prod,
       opts,
+    ),
+    null,
+  );
+});
+
+const two = {
+  'br-prod-fake': 'production',
+  'ep-prod-fake': "production's compute",
+  'br-stg-fake': 'staging',
+  'ep-stg-fake': "staging's compute",
+};
+const mapped = { readOnlyCompute: { 'br-prod-fake': 'ep-ro-fake' } };
+const sel = { sql: 'select 1' };
+
+test('a protected branch with no replica allows one read statement by branch_id', () => {
+  for (const opts of [{}, mapped])
+    assert.equal(
+      neonDecision('run_sql', { branch_id: 'br-stg-fake', ...sel }, two, opts),
+      null,
+    );
+});
+
+test('a protected branch with no replica still gets every text check', () => {
+  for (const sql of [
+    'delete from x',
+    'select 1; drop table x',
+    'select "setval"(\'s\', 1)',
+    'select 1 /* c */',
+    'select 1 -- c\r; drop table x',
+    "select nextval('s')",
+    'select * from x for share',
+    'select * into evil from x',
+  ])
+    assert.match(
+      neonDecision('run_sql', { branch_id: 'br-stg-fake', sql }, two, mapped),
+      /one read statement|cannot read/,
+      sql,
+    );
+});
+
+test('a mapped branch still needs its own compute_id', () => {
+  const args = { branch_id: 'br-prod-fake', ...sel };
+  assert.match(
+    neonDecision('run_sql', args, two, mapped),
+    /compute_id "ep-ro-fake"/,
+  );
+  assert.match(
+    neonDecision(
+      'run_sql',
+      { ...args, compute_id: 'ep-prod-fake' },
+      two,
+      mapped,
+    ),
+    /read-only compute/,
+  );
+  assert.equal(
+    neonDecision('run_sql', { ...args, compute_id: 'ep-ro-fake' }, two, mapped),
+    null,
+  );
+});
+
+test('run_sql with no branch is denied while any compute is mapped', () => {
+  assert.match(neonDecision('run_sql', sel, two, mapped), /read-only compute/);
+  // With nothing mapped it is the default branch and gets the text checks.
+  assert.equal(neonDecision('run_sql', sel, two, {}), null);
+  assert.match(
+    neonDecision('run_sql', { sql: 'delete from x' }, two, {}),
+    /one read statement/,
+  );
+});
+
+test('an unmapped branch cannot borrow a mapped branch compute or a protected endpoint', () => {
+  for (const extra of [
+    { compute_id: 'ep-ro-fake' },
+    { compute_id: 'ep-prod-fake' },
+    { endpoint_id: 'ep-prod-fake' },
+    { endpoint_id: 'EP-PROD-FAKE' },
+    { compute_id: 'ep-stg-fake' },
+  ])
+    for (const branch_id of ['br-stg-fake', 'br-scratch-fake'])
+      assert.match(
+        neonDecision('run_sql', { branch_id, ...extra, ...sel }, two, mapped),
+        /no read-only compute/,
+        JSON.stringify({ branch_id, ...extra }),
+      );
+  // A protected compute with no branch at all is the default branch: denied.
+  assert.match(
+    neonDecision(
+      'run_sql',
+      { compute_id: 'ep-prod-fake', ...sel },
+      two,
+      mapped,
+    ),
+    /read-only compute/,
+  );
+  // Nothing mapped: a protected branch matched through its endpoint gets the text checks.
+  assert.equal(
+    neonDecision(
+      'run_sql',
+      { branch_id: 'br-x-fake', endpoint_id: 'ep-stg-fake', ...sel },
+      two,
+      {},
+    ),
+    null,
+  );
+  assert.match(
+    neonDecision(
+      'run_sql',
+      {
+        branch_id: 'br-x-fake',
+        endpoint_id: 'ep-stg-fake',
+        sql: 'delete from x',
+      },
+      two,
+      {},
+    ),
+    /one read statement/,
+  );
+});
+
+test('a branch alias cannot reach the text checks while computes are mapped', () => {
+  const byName = { ...two, main: 'production' };
+  assert.match(
+    neonDecision('run_sql', { branch_id: 'main', ...sel }, byName, mapped),
+    /br- id/,
+  );
+});
+
+test('an unprotected branch can run any SQL even with computes mapped elsewhere', () => {
+  assert.equal(
+    neonDecision(
+      'run_sql',
+      { branch_id: 'br-scratch-fake', sql: 'drop table x' },
+      two,
+      mapped,
+    ),
+    null,
+  );
+});
+
+test('tools whose response carries a secret are denied on a protected target', () => {
+  for (const [tool, args] of [
+    ['get_connection_string', { branch_id: 'br-prod-fake' }],
+    ['get_realtime_secret', { branch_id: 'br-prod-fake' }],
+    ['rotate_realtime_secret', { branch_id: 'br-prod-fake' }],
+    ['create_postgres_role', { branch_id: 'br-prod-fake', name: 'r' }],
+    [
+      'reset_postgres_role_password',
+      { branch_id: 'br-prod-fake', role_name: 'r' },
+    ],
+    ['create_credential', { branch_id: 'br-prod-fake' }],
+    ['rotate_credential', { branch_id: 'br-prod-fake', token_id: 't' }],
+    ['create_auth_oauth_client', { branch_id: 'br-prod-fake' }],
+    ['rotate_auth_oauth_client_secret', { branch_id: 'br-prod-fake' }],
+    ['create_branch', { parent_id: 'br-prod-fake', name: 'scratch' }],
+    ['create_branch', { parent_id: 'BR-PROD-FAKE', name: 'scratch' }],
+  ])
+    assert.match(
+      neonDecision(tool, args, two, mapped),
+      /connection string or secret/,
+      tool,
+    );
+  // No parent is the default branch, which is production.
+  assert.match(
+    neonDecision('create_branch', { name: 'scratch' }, two, mapped),
+    /default branch/,
+  );
+});
+
+test('an unprotected parent may create a branch, and an unprotected branch may get its connection string', () => {
+  assert.equal(
+    neonDecision(
+      'create_branch',
+      { parent_id: 'br-scratch-fake' },
+      two,
+      mapped,
+    ),
+    null,
+  );
+  assert.equal(
+    neonDecision(
+      'get_connection_string',
+      { branch_id: 'br-scratch-fake' },
+      two,
+      mapped,
     ),
     null,
   );
