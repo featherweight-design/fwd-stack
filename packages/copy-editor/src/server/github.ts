@@ -6,7 +6,11 @@ type Fetch = typeof fetch;
 /** GitHub caps one workflow_dispatch input value at 65,535 characters. */
 export const MAX_INPUT_CHARS = 65535;
 
-export const BRANCH_PATTERN = /^copy-edit\/[0-9a-z-]+$/;
+/** Also the wrapper's pattern (workflow/import-wrapper.mjs). A test keeps the two equal. */
+export const BRANCH_PATTERN = /^copy-edit\/[0-9a-z-]{1,80}$/;
+
+const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const RUN_PAGES = 3;
 
 export type Status = {
   state: 'none' | 'running' | 'pr' | 'failed' | 'error';
@@ -24,7 +28,8 @@ function targetOf(host: CopyHost) {
   const { repo, workflowFile, baseBranch } = host.target;
   if (
     typeof repo !== 'string' ||
-    !/^[^/\s]+\/[^/\s]+$/.test(repo) ||
+    !REPO_PATTERN.test(repo) ||
+    repo.split('/').some((seg) => seg === '.' || seg === '..') ||
     typeof workflowFile !== 'string' ||
     workflowFile === '' ||
     typeof baseBranch !== 'string' ||
@@ -120,23 +125,24 @@ export async function findStatus(
         : undefined;
     if (typeof url === 'string') return { state: 'pr', prUrl: url };
 
-    const runRes = await call(
-      host,
-      fetchImpl,
-      `/repos/${repo}/actions/workflows/${encodeURIComponent(workflowFile)}/runs?event=workflow_dispatch&per_page=100`,
-      { method: 'GET' },
-    );
-    if (!runRes.ok) {
-      await drain(runRes);
-      reportHttp(host, 'copy-editor.status', runRes.status);
-      return { state: 'error' };
-    }
-    const data = await json(runRes);
-    const runs =
-      typeof data === 'object' && data !== null && 'workflow_runs' in data
-        ? data.workflow_runs
-        : undefined;
-    if (Array.isArray(runs)) {
+    for (let page = 1; page <= RUN_PAGES; page++) {
+      const runRes = await call(
+        host,
+        fetchImpl,
+        `/repos/${repo}/actions/workflows/${encodeURIComponent(workflowFile)}/runs?event=workflow_dispatch&per_page=100&page=${page}`,
+        { method: 'GET' },
+      );
+      if (!runRes.ok) {
+        await drain(runRes);
+        reportHttp(host, 'copy-editor.status', runRes.status);
+        return { state: 'error' };
+      }
+      const data = await json(runRes);
+      const runs =
+        typeof data === 'object' && data !== null && 'workflow_runs' in data
+          ? data.workflow_runs
+          : undefined;
+      if (!Array.isArray(runs)) return { state: 'error' };
       for (const r of runs as unknown[]) {
         const run = r as {
           display_title?: unknown;
@@ -150,11 +156,14 @@ export async function findStatus(
           continue;
         }
         if (run.status !== 'completed') return { state: 'running' };
+        // A cancelled run is a failed one: the PR was never opened.
         if (run.conclusion === 'success') return { state: 'none' };
         return { state: 'failed' };
       }
+      if (runs.length < 100) return { state: 'none' };
     }
-    return { state: 'none' };
+    // Every page was full and none matched: the run may be older than we read. Not "none".
+    return { state: 'error' };
   } catch {
     report(host, 'copy-editor.status', new Error('github request failed'));
     return { state: 'error' };
