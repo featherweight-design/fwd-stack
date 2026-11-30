@@ -1,0 +1,265 @@
+import assert from 'node:assert/strict';
+import { afterEach, beforeEach, test } from 'node:test';
+import { createHandlers } from '../src/server/index.ts';
+import {
+  makeHost,
+  post,
+  SECRET,
+  SECRET_ENV,
+  stubFetch,
+  url,
+} from './server-helpers.ts';
+
+const edit = { key: 'k1', from: 'Hello', to: 'Hi' };
+
+beforeEach(() => {
+  process.env[SECRET_ENV] = SECRET;
+});
+afterEach(() => {
+  delete process.env[SECRET_ENV];
+});
+
+async function everything(r: Response): Promise<string> {
+  const h = [...r.headers.entries()].join('|');
+  return h + (await r.clone().text());
+}
+
+test('submit 413 over the size cap', async () => {
+  const { impl, calls } = stubFetch();
+  const h = createHandlers(makeHost({ maxBodyBytes: 20 }), impl);
+  const r = await h.submit(post({ edits: [edit] }));
+  assert.equal(r.status, 413);
+  assert.equal(calls.length, 0);
+});
+
+test('submit 413 on a declared content-length over the cap', async () => {
+  const h = createHandlers(makeHost({ maxBodyBytes: 20 }), stubFetch().impl);
+  const r = await h.submit(post('{}', undefined, { 'content-length': '999' }));
+  assert.equal(r.status, 413);
+});
+
+test('submit 400 on duplicate key', async () => {
+  const h = createHandlers(makeHost(), stubFetch().impl);
+  const r = await h.submit(post({ edits: [edit, edit] }));
+  assert.equal(r.status, 400);
+});
+
+test('submit 404 on unknown key', async () => {
+  const h = createHandlers(makeHost(), stubFetch().impl);
+  const r = await h.submit(post({ edits: [{ ...edit, key: 'nope' }] }));
+  assert.equal(r.status, 404);
+});
+
+test('submit 422 on read-only row', async () => {
+  const { impl, calls } = stubFetch();
+  const h = createHandlers(makeHost(), impl);
+  const r = await h.submit(
+    post({ edits: [{ key: 'ro', from: 'Hello', to: 'x' }] }),
+  );
+  assert.equal(r.status, 422);
+  assert.equal(calls.length, 0);
+});
+
+test('submit 409 on stale edit and nothing is dispatched', async () => {
+  const { impl, calls } = stubFetch();
+  const h = createHandlers(makeHost(), impl);
+  const r = await h.submit(post({ edits: [{ ...edit, from: 'Old' }] }));
+  assert.equal(r.status, 409);
+  assert.equal(calls.length, 0);
+});
+
+test('submit 422 on house rule failure', async () => {
+  const host = makeHost({ validate: () => ['no'] });
+  const r = await createHandlers(host, stubFetch().impl).submit(
+    post({ edits: [edit] }),
+  );
+  assert.equal(r.status, 422);
+});
+
+test('submit 503 when the dispatch credential is missing', async () => {
+  delete process.env[SECRET_ENV];
+  const { impl, calls } = stubFetch();
+  const h = createHandlers(makeHost(), impl);
+  const r = await h.submit(post({ edits: [edit] }));
+  assert.equal(r.status, 503);
+  assert.equal(calls.length, 0);
+});
+
+test('submit 429 with Retry-After from the hook', async () => {
+  const { impl, calls } = stubFetch();
+  const host = makeHost({ hooks: { rateLimit: async () => 42 } });
+  const r = await createHandlers(host, impl).submit(post({ edits: [edit] }));
+  assert.equal(r.status, 429);
+  assert.equal(r.headers.get('retry-after'), '42');
+  assert.equal(calls.length, 0);
+});
+
+test('submit 429 on a second submit within 60 seconds by default', async () => {
+  const h = createHandlers(makeHost(), stubFetch().impl);
+  assert.equal((await h.submit(post({ edits: [edit] }))).status, 202);
+  const r = await h.submit(post({ edits: [edit] }));
+  assert.equal(r.status, 429);
+  assert.ok(Number(r.headers.get('retry-after')) >= 1);
+});
+
+test('submit 202 dispatches once with the expected payload', async () => {
+  const { impl, calls } = stubFetch();
+  const h = createHandlers(makeHost(), impl);
+  const r = await h.submit(post({ edits: [edit] }));
+  assert.equal(r.status, 202);
+  const { branch } = (await r.json()) as { branch: string };
+  assert.match(branch, /^copy-edit\/[0-9a-z-]+$/);
+  assert.equal(calls.length, 1);
+  const call = calls[0]!;
+  assert.equal(
+    call.url,
+    'https://api.github.com/repos/org/app/actions/workflows/copy.yml/dispatches',
+  );
+  assert.equal(call.init.method, 'POST');
+  const sent = JSON.parse(String(call.init.body)) as {
+    ref: string;
+    inputs: { edits: string; branch: string; actor: string };
+  };
+  assert.equal(sent.ref, 'main');
+  assert.equal(sent.inputs.branch, branch);
+  assert.equal(sent.inputs.actor, 'ed1');
+  assert.deepEqual(JSON.parse(sent.inputs.edits), [edit]);
+  assert.deepEqual(Object.keys(sent.inputs).sort(), [
+    'actor',
+    'branch',
+    'edits',
+  ]);
+});
+
+test('github client sends the host user agent', async () => {
+  const { impl, calls } = stubFetch();
+  await createHandlers(makeHost(), impl).submit(post({ edits: [edit] }));
+  const headers = calls[0]!.init.headers as Record<string, string>;
+  assert.equal(headers['user-agent'], 'copy-editor-test');
+});
+
+test('branch name ignores request input', async () => {
+  const { impl, calls } = stubFetch();
+  const req = new Request(url('/api/copy?branch=evil'), {
+    method: 'POST',
+    headers: { 'x-branch': 'evil' },
+    body: JSON.stringify({ edits: [edit], branch: 'evil', ref: 'evil' }),
+  });
+  const r = await createHandlers(makeHost(), impl).submit(req);
+  const { branch } = (await r.json()) as { branch: string };
+  assert.ok(branch.startsWith('copy-edit/'));
+  assert.ok(!branch.includes('evil'));
+  assert.ok(!String(calls[0]!.init.body).includes('evil'));
+});
+
+test('edits over the dispatch input limit are refused with 413', async () => {
+  const { impl, calls } = stubFetch();
+  const h = createHandlers(makeHost(), impl);
+  const r = await h.submit(
+    post({ edits: [{ key: 'k1', from: 'Hello', to: 'x'.repeat(66000) }] }),
+  );
+  assert.equal(r.status, 413);
+  assert.equal(calls.length, 0);
+});
+
+test('dispatch failure is 502 and the credential is not leaked', async () => {
+  const reports: string[] = [];
+  const failing = (async () => {
+    throw new Error('network down');
+  }) as unknown as typeof fetch;
+  const host = makeHost({
+    hooks: { report: (_t, e) => void reports.push(String(e)) },
+  });
+  const r = await createHandlers(host, failing).submit(post({ edits: [edit] }));
+  assert.equal(r.status, 502);
+  assert.ok(!(await everything(r)).includes(SECRET));
+  assert.ok(!reports.join().includes(SECRET));
+});
+
+test('the credential never appears in any response', async () => {
+  const h = createHandlers(makeHost(), stubFetch().impl);
+  const rs = [
+    await h.submit(post({ edits: [edit] })),
+    await h.submit(post({ edits: [edit] })),
+    await h.submit(post('nope')),
+    await h.rows(new Request(url())),
+    await h.status(new Request(url('/s?branch=copy-edit/abc-1'))),
+  ];
+  for (const r of rs) assert.ok(!(await everything(r)).includes(SECRET));
+});
+
+test('github client puts the credential only in the authorization header', async () => {
+  const { impl, calls } = stubFetch();
+  await createHandlers(makeHost(), impl).submit(post({ edits: [edit] }));
+  const c = calls[0]!;
+  const headers = c.init.headers as Record<string, string>;
+  assert.equal(headers['authorization'], `Bearer ${SECRET}`);
+  assert.ok(!c.url.includes(SECRET));
+  assert.ok(!String(c.init.body).includes(SECRET));
+});
+
+test('status 400 on a branch outside the pattern', async () => {
+  const h = createHandlers(makeHost(), stubFetch().impl);
+  const r = await h.status(new Request(url('/s?branch=main')));
+  assert.equal(r.status, 400);
+});
+
+test('status finds PR by head branch', async () => {
+  const { impl, calls } = stubFetch(200, [
+    [{ html_url: 'https://github.example.test/pr/1' }],
+  ]);
+  const h = createHandlers(makeHost(), impl);
+  const r = await h.status(new Request(url('/s?branch=copy-edit/abc-1')));
+  assert.deepEqual(await r.json(), {
+    state: 'pr',
+    prUrl: 'https://github.example.test/pr/1',
+  });
+  assert.ok(calls[0]!.url.includes('head=org%3Acopy-edit%2Fabc-1'));
+});
+
+test('status falls back to run by title', async () => {
+  const { impl } = stubFetch(200, [
+    [],
+    {
+      workflow_runs: [
+        {
+          display_title: 'copy edit copy-edit/zzz-9',
+          status: 'completed',
+          conclusion: 'success',
+        },
+        {
+          display_title: 'copy edit copy-edit/abc-1',
+          status: 'in_progress',
+          conclusion: null,
+        },
+      ],
+    },
+  ]);
+  const h = createHandlers(makeHost(), impl);
+  const r = await h.status(new Request(url('/s?branch=copy-edit/abc-1')));
+  assert.deepEqual(await r.json(), { state: 'running' });
+});
+
+test('status reports failed for a failed run and none when unknown', async () => {
+  const failed = stubFetch(200, [
+    [],
+    {
+      workflow_runs: [
+        {
+          display_title: 'copy-edit/abc-1',
+          status: 'completed',
+          conclusion: 'failure',
+        },
+      ],
+    },
+  ]);
+  const r1 = await createHandlers(makeHost(), failed.impl).status(
+    new Request(url('/s?branch=copy-edit/abc-1')),
+  );
+  assert.deepEqual(await r1.json(), { state: 'failed' });
+  const none = stubFetch(200, [[], { workflow_runs: [] }]);
+  const r2 = await createHandlers(makeHost(), none.impl).status(
+    new Request(url('/s?branch=copy-edit/abc-1')),
+  );
+  assert.deepEqual(await r2.json(), { state: 'none' });
+});
