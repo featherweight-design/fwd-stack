@@ -1,0 +1,378 @@
+/*
+ * Copy editor theme. Set any of these on :root (or an ancestor of the page) to match your app.
+ * Every one has a fallback, so the editor works with none set.
+ *   --copy-editor-bg      surfaces (bar, sheets)
+ *   --copy-editor-fg      text
+ *   --copy-editor-accent  outlines, primary button
+ *   --copy-editor-accent-fg  text on the accent colour (default white)
+ *   --copy-editor-border  borders
+ *   --copy-editor-radius  corner radius
+ *   --copy-editor-z       base z-index; the UI uses this value up to +4
+ *   --copy-editor-muted   secondary text
+ *   --copy-editor-danger  errors
+ *   --copy-editor-font    font family
+ */
+.ce-root {
+  --ce-bg: var(--copy-editor-bg, #ffffff);
+  --ce-fg: var(--copy-editor-fg, #1b1d21);
+  --ce-accent: var(--copy-editor-accent, #2457c5);
+  --ce-accent-fg: var(--copy-editor-accent-fg, #ffffff);
+  --ce-border: var(--copy-editor-border, #b9c0cc);
+  --ce-radius: var(--copy-editor-radius, 10px);
+  --ce-z: var(--copy-editor-z, 9000);
+  --ce-muted: var(--copy-editor-muted, #596273);
+  --ce-danger: var(--copy-editor-danger, #b3261e);
+  font-family: var(--copy-editor-font, system-ui, sans-serif);
+  font-size: 14px;
+  line-height: 1.4;
+  color: var(--ce-fg);
+}
+.ce-root *,
+.ce-root *::before,
+.ce-root *::after {
+  box-sizing: border-box;
+}
+.ce-root button,
+.ce-root textarea {
+  font: inherit;
+  color: inherit;
+}
+
+.ce-layer {
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: var(--ce-z);
+}
+.ce-ol {
+  position: absolute;
+  border-radius: 3px;
+  outline: 1px dashed var(--ce-accent);
+  outline-offset: 2px;
+}
+.ce-ol--ro {
+  outline: 1px dotted var(--ce-muted);
+}
+.ce-ol--edited {
+  outline: 1px solid var(--ce-accent);
+  background: color-mix(in srgb, var(--ce-accent) 12%, transparent);
+}
+.ce-ol--target {
+  outline: 2px solid var(--ce-accent);
+  outline-offset: 3px;
+  background: color-mix(in srgb, var(--ce-accent) 14%, transparent);
+}
+.ce-tag {
+  position: absolute;
+  max-width: calc(100vw - 16px);
+  padding: 2px 8px;
+  border: 1px solid var(--ce-border);
+  border-radius: 6px;
+  background: var(--ce-bg);
+  font-family: ui-monospace, monospace;
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ce-door,
+.ce-bar {
+  position: fixed;
+  z-index: calc(var(--ce-z) + 1);
+  background: var(--ce-bg);
+  border: 1px solid var(--ce-border);
+}
+.ce-door {
+  right: 16px;
+  bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 0 16px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+.ce-bar {
+  left: 0;
+  right: 0;
+  bottom: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  padding: 4px 12px calc(4px + env(safe-area-inset-bottom, 0px));
+  min-height: 52px;
+}
+.ce-bar__hint {
+  flex: 1 1 8em;
+  min-width: 0;
+  color: var(--ce-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ce-badge {
+  min-width: 22px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--ce-accent);
+  color: var(--ce-accent-fg);
+  font-size: 12px;
+  text-align: center;
+}
+
+.ce-btn {
+  min-height: 44px;
+  min-width: 44px;
+  padding: 0 16px;
+  border: 1px solid var(--ce-border);
+  border-radius: 999px;
+  background: transparent;
+  cursor: pointer;
+}
+.ce-btn--primary {
+  border-color: var(--ce-accent);
+  background: var(--ce-accent);
+  color: var(--ce-accent-fg);
+}
+.ce-root .ce-btn--primary {
+  color: var(--ce-accent-fg);
+}
+.ce-btn--text {
+  border-color: transparent;
+  text-decoration: underline;
+}
+.ce-btn--danger {
+  color: var(--ce-danger);
+}
+.ce-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.ce-btn:focus-visible,
+.ce-door:focus-visible,
+.ce-field:focus-visible {
+  outline: 2px solid var(--ce-accent);
+  outline-offset: 2px;
+}
+
+.ce-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: calc(var(--ce-z) + 2);
+  background: rgba(0, 0, 0, 0.45);
+}
+.ce-sheet {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: calc(var(--ce-z) + 3);
+  max-height: 85dvh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 16px 16px calc(16px + env(safe-area-inset-bottom, 0px));
+  border: 1px solid var(--ce-border);
+  border-radius: 18px 18px 0 0;
+  background: var(--ce-bg);
+  overflow-wrap: anywhere;
+}
+.ce-sheet:focus {
+  outline: none;
+}
+.ce-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.ce-head > :first-child {
+  flex: 1;
+  min-width: 0;
+}
+.ce-title {
+  font-weight: 600;
+  font-size: 15px;
+}
+.ce-key {
+  font-family: ui-monospace, monospace;
+  font-size: 11px;
+  color: var(--ce-muted);
+}
+.ce-label {
+  display: block;
+  margin: 8px 0 2px;
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--ce-muted);
+}
+.ce-field {
+  display: block;
+  width: 100%;
+  min-height: 88px;
+  padding: 10px;
+  border: 1px solid var(--ce-border);
+  border-radius: var(--ce-radius);
+  background: var(--ce-bg);
+  resize: vertical;
+}
+.ce-field[aria-invalid='true'] {
+  border-color: var(--ce-danger);
+}
+.ce-muted {
+  color: var(--ce-muted);
+}
+.ce-error {
+  margin: 6px 0 0;
+  color: var(--ce-danger);
+}
+.ce-banner {
+  margin-bottom: 12px;
+  padding: 8px 12px;
+  border: 1px solid var(--ce-danger);
+  border-radius: var(--ce-radius);
+  color: var(--ce-danger);
+}
+.ce-foot {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 8px;
+  margin-top: 16px;
+}
+.ce-foot .ce-grow {
+  margin-right: auto;
+}
+.ce-list {
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.ce-item {
+  padding: 8px 12px;
+  border: 1px solid var(--ce-border);
+  border-radius: var(--ce-radius);
+}
+.ce-item--bad {
+  border-color: var(--ce-danger);
+}
+.ce-from {
+  color: var(--ce-muted);
+  text-decoration: line-through;
+}
+.ce-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin-top: 4px;
+}
+
+.ce-notice {
+  position: fixed;
+  left: 8px;
+  right: 8px;
+  bottom: calc(60px + env(safe-area-inset-bottom, 0px));
+  z-index: calc(var(--ce-z) + 1);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 8px 8px 16px;
+  border: 1px solid var(--ce-border);
+  border-radius: var(--ce-radius);
+  background: var(--ce-bg);
+  overflow-wrap: anywhere;
+}
+.ce-notice > :first-child {
+  flex: 1;
+  min-width: 0;
+}
+.ce-notice a {
+  color: var(--ce-accent);
+}
+.ce-spin {
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  margin-right: 8px;
+  border: 2px solid var(--ce-border);
+  border-top-color: var(--ce-accent);
+  border-radius: 50%;
+  animation: ce-spin 0.9s linear infinite;
+}
+@keyframes ce-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ce-spin {
+    animation: none;
+  }
+}
+
+@media (min-width: 641px) {
+  .ce-bar {
+    left: auto;
+    right: 24px;
+    bottom: 24px;
+    max-width: min(560px, calc(100vw - 48px));
+    border-radius: 999px;
+    padding: 4px 8px 4px 16px;
+  }
+  .ce-door {
+    right: 24px;
+    bottom: 24px;
+  }
+  /* Default: centred in the viewport (inset plus auto margins), for a sheet with no anchor. */
+  .ce-sheet {
+    inset: 0;
+    margin: auto;
+    height: fit-content;
+    width: 420px;
+    max-height: 70dvh;
+    border-radius: 14px;
+  }
+  .ce-sheet--anchored {
+    inset: auto;
+    margin: 0;
+    left: var(--ce-left, 8px);
+    top: var(--ce-top, 8px);
+  }
+  .ce-sheet--tray {
+    inset: auto;
+    margin: 0;
+    right: 24px;
+    bottom: 88px;
+  }
+  .ce-scrim {
+    background: transparent;
+  }
+  .ce-notice {
+    left: auto;
+    right: 24px;
+    bottom: 88px;
+    width: 360px;
+  }
+}
+
+/* Visually hidden, still read by assistive tech. */
+.ce-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}

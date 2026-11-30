@@ -55,7 +55,13 @@ export function createSubmission(
         return refuse('unsaved');
       }
       set({ phase: 'submitting' });
-      const res = await client.submit(edits);
+      let res: Awaited<ReturnType<ApiClient['submit']>>;
+      try {
+        res = await client.submit(edits);
+      } catch {
+        // A client that throws must not leave the state stuck on `submitting`.
+        res = { ok: false, error: { kind: 'network', status: 0 } };
+      }
       if (res.ok) {
         // Keep anything edited again while the request was in flight.
         const now = store.get();

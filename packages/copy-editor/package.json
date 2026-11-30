@@ -12,7 +12,8 @@
     "./core": "./src/core/index.ts",
     "./walker": "./src/walker/index.ts",
     "./server": "./src/server/index.ts",
-    "./client": "./src/client/index.ts"
+    "./client": "./src/client/index.ts",
+    "./client/theme.css": "./src/client/theme.css"
   },
   "scripts": {
     "typecheck": "tsc --noEmit -p tsconfig.json"

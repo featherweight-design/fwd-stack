@@ -1,4 +1,12 @@
-export type { CopyEditorStrings } from './strings.ts';
+export {
+  STRING_KEYS,
+  type CopyEditorStrings,
+  type CopyEditorStringKey,
+} from './strings.ts';
+export {
+  CopyEditorProvider,
+  type CopyEditorProviderProps,
+} from './ui/provider.tsx';
 export { EXEMPT_ATTR, isExempt, type NodeLike } from './dom.ts';
 export {
   createMatcher,
