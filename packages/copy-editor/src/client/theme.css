@@ -328,19 +328,25 @@
     right: 24px;
     bottom: 24px;
   }
+  /* Default: centred in the viewport (inset plus auto margins), for a sheet with no anchor. */
   .ce-sheet {
-    left: var(--ce-left, auto);
-    right: auto;
-    top: var(--ce-top, auto);
-    bottom: auto;
+    inset: 0;
+    margin: auto;
+    height: fit-content;
     width: 420px;
     max-height: 70dvh;
     border-radius: 14px;
   }
+  .ce-sheet--anchored {
+    inset: auto;
+    margin: 0;
+    left: var(--ce-left, 8px);
+    top: var(--ce-top, 8px);
+  }
   .ce-sheet--tray {
-    left: auto;
+    inset: auto;
+    margin: 0;
     right: 24px;
-    top: auto;
     bottom: 88px;
   }
   .ce-scrim {

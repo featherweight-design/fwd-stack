@@ -59,8 +59,8 @@ async function load(spec, fromEnv) {
   return mod.default ?? mod;
 }
 
-/** `closed: true` answers the rows route with 404, as a gate that is shut does. */
-export async function startFixture({ closed = false } = {}) {
+/** Bundle the fixture host once; every server below serves the same output. */
+export async function buildFixture() {
   const esbuild = await load('esbuild', process.env.E2E_ESBUILD);
   const mods = process.env.E2E_REACT_MODULES;
   const alias = mods
@@ -81,18 +81,31 @@ export async function startFixture({ closed = false } = {}) {
     define: { 'process.env.NODE_ENV': '"production"' },
     logLevel: 'error',
   });
-  const files = new Map(
-    built.outputFiles.map((f) => [`/${path.basename(f.path)}`, f]),
-  );
-  // The chunk holding the overlay, found by a marker it renders, so the probe can tell whether it loaded.
+  // The chunk holding the overlay, found by a marker it renders, so the probe can tell whether it
+  // loaded. Failing loudly here keeps "the chunk was never fetched" from passing for nothing.
   const overlay = built.outputFiles.find((f) =>
     f.text.includes('data-copy-editor-bar'),
+  );
+  if (!overlay)
+    throw new Error('fixture: overlay chunk marker not found in the bundle');
+  const overlayChunk = `/${path.basename(overlay.path)}`;
+  if (path.basename(overlay.path).startsWith('fixture-client')) {
+    throw new Error('fixture: the overlay is not a separate chunk');
+  }
+  return { outputFiles: built.outputFiles, overlayChunk };
+}
+
+/** `closed: true` answers the rows route with 404, as a gate that is shut does. */
+export async function startFixture({ bundle, closed = false } = {}) {
+  const built = bundle ?? (await buildFixture());
+  const files = new Map(
+    built.outputFiles.map((f) => [`/${path.basename(f.path)}`, f]),
   );
   const state = {
     submitted: [],
     statusCalls: 0,
     chunkRequests: [],
-    overlayChunk: overlay ? `/${path.basename(overlay.path)}` : '',
+    overlayChunk: built.overlayChunk,
   };
   const server = createServer((req, res) => {
     const url = new URL(req.url ?? '/', 'http://x');

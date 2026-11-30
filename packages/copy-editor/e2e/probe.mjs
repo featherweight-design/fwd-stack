@@ -1,4 +1,4 @@
-/* global document */
+/* global document, window */
 /* eslint-disable no-console -- a probe reports on stdout */
 // The phone and desktop probe for the copy-editor UI. Dev-only; CI does not run it.
 //
@@ -10,7 +10,7 @@
 // any check fails and 2 when it cannot run.
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import { startFixture } from './fixture.mjs';
+import { ROWS, buildFixture, startFixture } from './fixture.mjs';
 
 async function loadPlaywright() {
   try {
@@ -59,6 +59,8 @@ const textPoint = (page, sel) =>
     const b = r.getBoundingClientRect();
     return { x: b.left + Math.min(b.width, 40) / 2, y: b.top + b.height / 2 };
   }, sel);
+
+const bundle = await buildFixture();
 
 async function runWidth(base, state, { name, viewport, touch }) {
   const ctx = await browser.newContext({
@@ -163,7 +165,9 @@ async function runWidth(base, state, { name, viewport, touch }) {
   // Placeholder string: losing {name} is an error.
   const open = async (sel) => {
     await press(sel);
-    if (touch) await press(sel);
+    // A phone needs a second tap, unless the line was already the target.
+    if (touch && (await page.getByRole('dialog').count()) === 0)
+      await press(sel);
     await dialog.waitFor();
   };
   await open('#greeting');
@@ -182,6 +186,32 @@ async function runWidth(base, state, { name, viewport, touch }) {
   await dialog.waitFor({ state: 'hidden' });
   ok(
     'placeholder edit saved',
+    (await page.locator('[data-copy-editor-tray-button]').innerText()).includes(
+      '(2)',
+    ),
+  );
+
+  // Reverting a queued edit to the original text removes it; it never queues a no-op.
+  await open('#body');
+  await field.fill('Short body');
+  await pressControl(page.getByRole('button', { name: 'Save edit' }));
+  await dialog.waitFor({ state: 'hidden' });
+  const three = (
+    await page.locator('[data-copy-editor-tray-button]').innerText()
+  ).includes('(3)');
+  await open('#body');
+  await field.fill(ROWS.find((r) => r.key === 'home.body').text);
+  const revert = page.getByRole('button', { name: 'Remove edit' });
+  ok(
+    'reverting to the original offers removal, not a no-op save',
+    three &&
+      (await revert.count()) >= 1 &&
+      (await page.getByRole('button', { name: 'Save edit' }).count()) === 0,
+  );
+  await pressControl(revert.last());
+  await dialog.waitFor({ state: 'hidden' });
+  ok(
+    'revert removes the queued edit',
     (await page.locator('[data-copy-editor-tray-button]').innerText()).includes(
       '(2)',
     ),
@@ -226,6 +256,59 @@ async function runWidth(base, state, { name, viewport, touch }) {
   ok('tray lists pending edits', items === 2, String(items));
   await tapTargets('tray');
   await noOverflow('tray');
+  // An editor opened from the tray has a defined place, the tray waits under it, focus comes back.
+  const first = page.locator('.ce-item').first();
+  const firstKey = await first.locator('.ce-key').innerText();
+  const editBtn = first.getByRole('button', { name: 'Edit copy' });
+  await pressControl(editBtn);
+  const trayEditor = page.getByRole('dialog', { name: firstKey });
+  await trayEditor.waitFor();
+  const geo = await page.evaluate((k) => {
+    const d = document.querySelector(`[role=dialog][aria-label="${k}"]`);
+    const r = d.getBoundingClientRect();
+    const tray = document.querySelector('.ce-sheet--tray');
+    return {
+      r: [r.left, r.top, r.right, r.bottom],
+      vw: window.innerWidth,
+      vh: window.innerHeight,
+      trayInert: tray.hasAttribute('inert'),
+      focusIn: d.contains(document.activeElement),
+    };
+  }, firstKey);
+  const [l, t, rt, b] = geo.r;
+  const placed =
+    l >= 0 &&
+    t >= 0 &&
+    rt <= geo.vw &&
+    b <= geo.vh &&
+    (touch
+      ? Math.abs(b - geo.vh) < 2
+      : Math.abs((l + rt) / 2 - geo.vw / 2) < 2 &&
+        Math.abs((t + b) / 2 - geo.vh / 2) < 2);
+  ok(
+    'tray-opened editor sits inside the viewport at a defined place',
+    placed,
+    JSON.stringify(geo.r),
+  );
+  ok(
+    'tray is inert and focus is in the editor',
+    geo.trayInert && geo.focusIn,
+    JSON.stringify([geo.trayInert, geo.focusIn]),
+  );
+  await noOverflow('tray editor');
+  await pressControl(trayEditor.getByRole('button', { name: 'Cancel' }));
+  await trayEditor.waitFor({ state: 'hidden' });
+  const back = await page.evaluate(() => ({
+    trayInert: document.querySelector('.ce-sheet--tray').hasAttribute('inert'),
+    onEdit:
+      document.activeElement?.closest('.ce-item') ===
+      document.querySelector('.ce-item'),
+  }));
+  ok(
+    'closing it returns focus to the tray item',
+    !back.trayInert && back.onEdit,
+    JSON.stringify(back),
+  );
   await pressControl(page.getByRole('button', { name: 'Open pull request' }));
   await page.locator('[data-copy-editor-notice]').waitFor();
   ok(
@@ -312,7 +395,7 @@ async function runWidth(base, state, { name, viewport, touch }) {
 }
 
 async function runClosed(width) {
-  const fx = await startFixture({ closed: true });
+  const fx = await startFixture({ bundle, closed: true });
   const ctx = await browser.newContext({ viewport: width.viewport });
   const page = await ctx.newPage();
   await page.goto(fx.base);
@@ -337,12 +420,14 @@ async function runClosed(width) {
 let failed = false;
 try {
   for (const w of WIDTHS) {
-    const fx = await startFixture();
+    const fx = await startFixture({ bundle });
     try {
       await runWidth(fx.base, fx.state, w);
     } catch (e) {
       failed = true;
-      console.log(`FAIL [${w.name}] probe threw: ${e.message.split('\n')[0]}`);
+      console.log(
+        `FAIL [${w.name}] probe threw: ${e.stack.split('\n').slice(0, 4).join(' | ')}`,
+      );
     } finally {
       fx.close();
     }

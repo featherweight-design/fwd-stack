@@ -7,7 +7,6 @@ import {
   type KeyboardEvent,
   type ReactNode,
 } from 'react';
-import { EXEMPT_ATTR } from '../dom.ts';
 import type { Box } from './logic.ts';
 
 export function CloseIcon() {
@@ -54,9 +53,12 @@ export function Sheet(props: {
   className?: string;
   /** Desktop popover anchor: the line on the page. Ignored by the phone layout. */
   anchor?: Box | undefined;
+  /** Another sheet is on top: nothing in this one takes focus or clicks. */
+  inert?: boolean;
   children: ReactNode;
 }) {
   const ref = useRef<HTMLDivElement>(null);
+  const scrim = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState<CSSProperties>({});
   const { anchor } = props;
   useLayoutEffect(() => {
@@ -73,12 +75,27 @@ export function Sheet(props: {
       '--ce-left': `${left}px`,
     } as CSSProperties);
   }, [anchor]);
+  const inert = props.inert === true;
+  // A layout effect, so the sheet is live again before the one above it hands focus back.
+  useLayoutEffect(() => {
+    for (const el of [ref.current, scrim.current]) {
+      if (inert) el?.setAttribute('inert', '');
+      else el?.removeAttribute('inert');
+    }
+  }, [inert]);
   useEffect(() => {
     const opener = document.activeElement;
     const first = ref.current?.querySelector<HTMLElement>('[data-autofocus]');
     (first ?? ref.current)?.focus();
     return () => {
       if (opener instanceof HTMLElement && opener.isConnected) opener.focus();
+      else {
+        // The opener is gone (a removed edit): land on the sheet still open, if any.
+        const open = document.querySelectorAll<HTMLElement>(
+          '[data-copy-editor-exempt] [role="dialog"]:not([inert])',
+        );
+        open[open.length - 1]?.focus();
+      }
     };
   }, []);
   const onKeyDown = (e: KeyboardEvent) => {
@@ -99,14 +116,19 @@ export function Sheet(props: {
   };
   return (
     <>
-      <div className="ce-scrim" aria-hidden="true" onClick={props.onDismiss} />
+      <div
+        ref={scrim}
+        className="ce-scrim"
+        aria-hidden="true"
+        onClick={props.onDismiss}
+      />
       <div
         ref={ref}
         role="dialog"
         aria-modal="true"
         aria-label={props.label}
         tabIndex={-1}
-        className={`ce-sheet ${props.className ?? ''}`}
+        className={`ce-sheet${anchor ? ' ce-sheet--anchored' : ''} ${props.className ?? ''}`}
         style={pos}
         onKeyDown={onKeyDown}
       >
@@ -114,34 +136,4 @@ export function Sheet(props: {
       </div>
     </>
   );
-}
-
-const isExemptOrInside = (el: Element): boolean =>
-  el.closest(`[${EXEMPT_ATTR}]`) !== null;
-
-/**
- * Mark everything outside the exempt subtrees inert. A branch that contains an exempt node is
- * walked into rather than marked, so the exempt node stays live. Returns the restore function.
- * Safe to call again: it marks only what is not marked yet.
- */
-export function inertOutsideExempt(
-  root: HTMLElement = document.body,
-): () => void {
-  const marked: Element[] = [];
-  const walk = (el: Element): void => {
-    if (isExemptOrInside(el) || el.hasAttribute('inert')) return;
-    if (el.querySelector(`[${EXEMPT_ATTR}]`)) {
-      for (const child of [...el.children]) walk(child);
-      return;
-    }
-    el.setAttribute('inert', '');
-    marked.push(el);
-  };
-  for (const child of [...root.children]) {
-    if (child.tagName === 'SCRIPT' || child.tagName === 'STYLE') continue;
-    walk(child);
-  }
-  return () => {
-    for (const el of marked) el.removeAttribute('inert');
-  };
 }

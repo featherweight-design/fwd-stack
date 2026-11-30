@@ -168,6 +168,8 @@ export function uiReducer(state: UiState, action: UiAction): UiState {
     case 'stop':
       return { ...state, on: false, target: null, editing: null, tray: false };
     case 'target':
+      if (state.target === action.id && state.touch === action.touch)
+        return state;
       return { ...state, target: action.id, touch: action.touch };
     case 'open':
       return { ...state, editing: { key: action.key, id: action.id } };
@@ -182,4 +184,28 @@ export function uiReducer(state: UiState, action: UiAction): UiState {
       if (state.target !== null) return { ...state, target: null };
       return uiReducer(state, { type: 'stop' });
   }
+}
+
+/** What Save does with a draft: nothing, queue it, or drop the queued edit (the draft is the original). */
+export function draftAction(
+  original: string,
+  pending: string | undefined,
+  draft: string,
+): 'none' | 'save' | 'remove' {
+  if (draft === original) return pending === undefined ? 'none' : 'remove';
+  return draft === pending ? 'none' : 'save';
+}
+
+/**
+ * Whether a press came from a finger. The last pointer type seen wins, so a laptop with a
+ * touchscreen follows whichever it was just used with; the coarse-pointer media query is only the
+ * default before any pointer event.
+ */
+export function isTouchPress(
+  lastPointerType: string | undefined,
+  coarse: boolean,
+): boolean {
+  if (lastPointerType === 'touch') return true;
+  if (lastPointerType === 'mouse' || lastPointerType === 'pen') return false;
+  return coarse;
 }

@@ -69,45 +69,43 @@ export function CopyEditorProvider(props: CopyEditorProviderProps) {
   return (
     <>
       {props.children}
-      {
-        <div className="ce-root" data-copy-editor-exempt="">
-          {!ui.on && (
-            <button
-              ref={door}
-              type="button"
-              className="ce-door"
-              data-copy-editor-door=""
-              onClick={() => dispatch({ type: 'start' })}
-            >
-              {controlName(strings, 'door')}
-              {edits.length > 0 && (
-                <span
-                  className="ce-badge"
-                  aria-label={controlName(strings, 'tray', {
-                    n: String(edits.length),
-                  })}
-                >
-                  {edits.length}
-                </span>
-              )}
-            </button>
-          )}
-          {ui.loaded && (
-            <Suspense fallback={null}>
-              <Overlay
-                strings={strings}
-                client={client}
-                store={store}
-                rows={ready}
-                edits={edits}
-                ui={ui}
-                dispatch={dispatch}
-                submit={submit}
-              />
-            </Suspense>
-          )}
-        </div>
-      }
+      <div className="ce-root" data-copy-editor-exempt="">
+        {!ui.on && (
+          <button
+            ref={door}
+            type="button"
+            className="ce-door"
+            data-copy-editor-door=""
+            onClick={() => dispatch({ type: 'start' })}
+          >
+            {controlName(strings, 'door')}
+            {edits.length > 0 && (
+              <span
+                className="ce-badge"
+                aria-label={controlName(strings, 'tray', {
+                  n: String(edits.length),
+                })}
+              >
+                {edits.length}
+              </span>
+            )}
+          </button>
+        )}
+        {ui.loaded && (
+          <Suspense fallback={null}>
+            <Overlay
+              strings={strings}
+              client={client}
+              store={store}
+              rows={ready}
+              edits={edits}
+              ui={ui}
+              dispatch={dispatch}
+              submit={submit}
+            />
+          </Suspense>
+        )}
+      </div>
     </>
   );
 }

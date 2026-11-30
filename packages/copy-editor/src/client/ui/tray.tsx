@@ -16,6 +16,8 @@ export type TrayProps = {
   onRemove: (key: string) => void;
   onClear: () => void;
   onClose: () => void;
+  /** The editor is open above the tray. */
+  inert?: boolean;
 };
 
 /** Every pending edit, one submit, and why a submit was refused. */
@@ -29,6 +31,7 @@ export function Tray(props: TrayProps) {
       label={controlName(strings, 'tray', { n: String(edits.length) })}
       onDismiss={props.onClose}
       className="ce-sheet--tray"
+      inert={props.inert === true}
     >
       <div className="ce-head">
         <div className="ce-title" data-autofocus tabIndex={-1}>
@@ -42,8 +45,8 @@ export function Tray(props: TrayProps) {
       {error && (
         <div role="alert" className="ce-banner">
           <div>{errorMessage(error, strings)}</div>
-          {error.reasons?.map((r) => (
-            <div key={r}>{r}</div>
+          {error.reasons?.map((r, i) => (
+            <div key={`${i}:${r}`}>{r}</div>
           ))}
           {error.kind === 'unsaved' && (
             <button

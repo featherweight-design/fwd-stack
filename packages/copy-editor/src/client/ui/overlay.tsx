@@ -14,11 +14,12 @@ import type { useSubmit } from '../hooks.ts';
 import { scanDom, type ScannedNode } from '../scan.ts';
 import type { EditStore } from '../store.ts';
 import type { CopyEditorStrings } from '../strings.ts';
-import { inertOutsideExempt } from './chrome.tsx';
 import { Editor } from './editor.tsx';
+import { createInertGuard } from './inert.ts';
 import {
   controlName,
   hitTest,
+  isTouchPress,
   walk,
   type Box,
   type UiAction,
@@ -83,6 +84,21 @@ export default function Overlay(props: OverlayProps) {
           box: { x: r.left, y: r.top, w: r.width, h: r.height },
         });
     });
+    const prev = placedRef.current;
+    const same =
+      prev.length === next.length &&
+      prev.every((p, i) => {
+        const n = next[i]!;
+        return (
+          p.id === n.id &&
+          p.row === n.row &&
+          p.box.x === n.box.x &&
+          p.box.y === n.box.y &&
+          p.box.w === n.box.w &&
+          p.box.h === n.box.h
+        );
+      });
+    if (same) return;
     placedRef.current = next;
     setPlaced(next);
   }, []);
@@ -90,7 +106,8 @@ export default function Overlay(props: OverlayProps) {
   // While the mode is on: scan, outline, and keep the page inert except exempt nodes.
   useEffect(() => {
     if (!ui.on) return;
-    const restores = [inertOutsideExempt()];
+    const guard = createInertGuard(document.body);
+    guard.apply();
     let timer = 0;
     const rescan = () => {
       entries.current = scanDom(document.body, rows);
@@ -101,7 +118,7 @@ export default function Overlay(props: OverlayProps) {
       if (records.every((r) => inExempt(r.target))) return;
       window.clearTimeout(timer);
       timer = window.setTimeout(() => {
-        restores.push(inertOutsideExempt());
+        guard.apply();
         rescan();
       }, 150);
     });
@@ -110,7 +127,9 @@ export default function Overlay(props: OverlayProps) {
       subtree: true,
       characterData: true,
     });
-    const schedule = () => {
+    const schedule = (e?: Event) => {
+      // The kit's own scrolling (tray list, textarea) moves nothing on the page.
+      if (e && inExempt(e.target)) return;
       if (!frame.current) frame.current = requestAnimationFrame(measure);
     };
     window.addEventListener('scroll', schedule, true);
@@ -122,7 +141,7 @@ export default function Overlay(props: OverlayProps) {
       window.removeEventListener('resize', schedule);
       cancelAnimationFrame(frame.current);
       frame.current = 0;
-      for (const undo of restores) undo();
+      guard.release();
       entries.current = [];
       placedRef.current = [];
       setPlaced([]);
@@ -134,14 +153,17 @@ export default function Overlay(props: OverlayProps) {
   useEffect(() => {
     if (!ui.on) return;
     const busy = () => uiRef.current.editing !== null;
+    let pointerType: string | undefined;
+    const coarse = window.matchMedia('(pointer: coarse)').matches;
+    const onPointer = (e: PointerEvent) => {
+      pointerType = e.pointerType;
+    };
     const onClick = (e: MouseEvent) => {
       if (inExempt(e.target)) return;
       e.preventDefault();
       e.stopPropagation();
       if (busy()) return;
-      const touch =
-        (e as PointerEvent).pointerType === 'touch' ||
-        window.matchMedia('(pointer: coarse)').matches;
+      const touch = isTouchPress(pointerType, coarse);
       const hit = hitTest(placedRef.current, e.clientX, e.clientY);
       if (!hit) return dispatch({ type: 'target', id: null, touch });
       if (!touch || uiRef.current.target === hit.id) {
@@ -150,6 +172,7 @@ export default function Overlay(props: OverlayProps) {
       } else dispatch({ type: 'target', id: hit.id, touch });
     };
     const onMove = (e: PointerEvent) => {
+      onPointer(e);
       if (e.pointerType === 'touch' || busy() || inExempt(e.target)) return;
       const hit = hitTest(placedRef.current, e.clientX, e.clientY);
       dispatch({ type: 'target', id: hit ? hit.id : null, touch: false });
@@ -181,10 +204,12 @@ export default function Overlay(props: OverlayProps) {
         }
       }
     };
+    document.addEventListener('pointerdown', onPointer, true);
     document.addEventListener('click', onClick, true);
     document.addEventListener('pointermove', onMove, true);
     document.addEventListener('keydown', onKey);
     return () => {
+      document.removeEventListener('pointerdown', onPointer, true);
       document.removeEventListener('click', onClick, true);
       document.removeEventListener('pointermove', onMove, true);
       document.removeEventListener('keydown', onKey);
@@ -295,6 +320,7 @@ export default function Overlay(props: OverlayProps) {
           onRemove={(key) => store.remove(key)}
           onClear={() => store.clear()}
           onClose={() => dispatch({ type: 'tray', open: false })}
+          inert={ui.editing !== null}
         />
       )}
       {ui.on && editingRow && (

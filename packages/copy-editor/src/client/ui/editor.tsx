@@ -2,7 +2,7 @@ import { useState } from 'react';
 import type { CopyString } from '../../core/types.ts';
 import type { CopyEditorStrings } from '../strings.ts';
 import { CloseButton, Sheet } from './chrome.tsx';
-import { checkDraft, controlName, type Box } from './logic.ts';
+import { checkDraft, controlName, draftAction, type Box } from './logic.ts';
 
 export type EditorProps = {
   strings: CopyEditorStrings;
@@ -23,7 +23,7 @@ export function Editor(props: EditorProps) {
   const { strings, row, pending, box, reasons } = props;
   const [draft, setDraft] = useState(pending ?? row.text);
   const check = checkDraft(row, draft);
-  const dirty = draft !== row.text || pending !== undefined;
+  const action = draftAction(row.text, pending, draft);
   const bad = !check.ok;
   const head = (
     <div className="ce-head">
@@ -90,14 +90,14 @@ export function Editor(props: EditorProps) {
             {strings.extra}: {check.extra.map((n) => `{${n}}`).join(' ')}
           </p>
         )}
-        {reasons.map((r) => (
-          <p key={r} className="ce-error">
+        {reasons.map((r, i) => (
+          <p key={`${i}:${r}`} className="ce-error">
             {r}
           </p>
         ))}
       </div>
       <div className="ce-foot">
-        {pending !== undefined && (
+        {pending !== undefined && action !== 'remove' && (
           <button
             type="button"
             className="ce-btn ce-btn--text ce-btn--danger ce-grow"
@@ -112,10 +112,12 @@ export function Editor(props: EditorProps) {
         <button
           type="button"
           className="ce-btn ce-btn--primary"
-          disabled={bad || !dirty}
-          onClick={() => props.onSave(draft)}
+          disabled={bad || action === 'none'}
+          onClick={() =>
+            action === 'remove' ? props.onRemove() : props.onSave(draft)
+          }
         >
-          {controlName(strings, 'save')}
+          {controlName(strings, action === 'remove' ? 'remove' : 'save')}
         </button>
       </div>
     </Sheet>

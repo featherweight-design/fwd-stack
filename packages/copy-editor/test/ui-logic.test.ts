@@ -7,15 +7,19 @@ import {
   CONTROL_NAMES,
   checkDraft,
   controlName,
+  draftAction,
   errorMessage,
   hitTest,
   initialUi,
+  isTouchPress,
   safeUrl,
   uiReducer,
   walk,
   type ControlId,
   type UiState,
 } from '../src/client/ui/logic.ts';
+import { createInertGuard, type InertNode } from '../src/client/ui/inert.ts';
+import { EXEMPT_ATTR } from '../src/client/dom.ts';
 
 // Invented strings; the type makes this fail to compile when a key is added without a value.
 const strings: CopyEditorStrings = {
@@ -188,4 +192,73 @@ test('stop closes everything and escape does nothing while off', () => {
   assert.equal(s.editing, null);
   assert.equal(s.on, false);
   assert.equal(uiReducer(s, { type: 'escape' }), s);
+});
+
+test('a repeated target action returns the same state object', () => {
+  const s = uiReducer(initialUi, { type: 'target', id: 2, touch: false });
+  assert.equal(uiReducer(s, { type: 'target', id: 2, touch: false }), s);
+  assert.notEqual(uiReducer(s, { type: 'target', id: 2, touch: true }), s);
+  assert.notEqual(uiReducer(s, { type: 'target', id: 3, touch: false }), s);
+});
+
+test('a draft equal to the original never queues a no-op edit', () => {
+  assert.equal(draftAction('a', undefined, 'a'), 'none');
+  assert.equal(draftAction('a', 'b', 'a'), 'remove');
+  assert.equal(draftAction('a', undefined, 'b'), 'save');
+  assert.equal(draftAction('a', 'b', 'b'), 'none');
+  assert.equal(draftAction('a', 'b', 'c'), 'save');
+});
+
+test('the last pointer type decides touch, with the media query as the default', () => {
+  assert.equal(isTouchPress('touch', false), true);
+  assert.equal(isTouchPress('mouse', true), false);
+  assert.equal(isTouchPress('pen', true), false);
+  assert.equal(isTouchPress(undefined, true), true);
+  assert.equal(isTouchPress(undefined, false), false);
+  assert.equal(isTouchPress('', true), true);
+});
+
+function node(tag: string, attrs: string[] = [], kids: FakeNode[] = []) {
+  const set = new Set(attrs);
+  const n: FakeNode = {
+    tagName: tag,
+    isConnected: true,
+    children: kids,
+    attrs: set,
+    hasAttribute: (a) => set.has(a),
+    setAttribute: (a) => void set.add(a),
+    removeAttribute: (a) => void set.delete(a),
+  };
+  return n;
+}
+type FakeNode = InertNode & { attrs: Set<string>; children: FakeNode[] };
+
+test('the inert guard walks into branches holding exempt nodes and leaves host inert alone', () => {
+  const exempt = node('DIV', [EXEMPT_ATTR]);
+  const sibling = node('P');
+  const nested = node('SECTION', [], [node('A'), exempt]);
+  const hostInert = node('ASIDE', ['inert']);
+  const plain = node('MAIN');
+  const script = node('SCRIPT');
+  const root = node('BODY', [], [nested, hostInert, plain, script]);
+  nested.children.push(sibling);
+  const guard = createInertGuard(root);
+  guard.apply();
+  guard.apply();
+  assert.equal(nested.attrs.has('inert'), false);
+  assert.equal(exempt.attrs.has('inert'), false);
+  assert.equal(nested.children[0]!.attrs.has('inert'), true);
+  assert.equal(sibling.attrs.has('inert'), true);
+  assert.equal(plain.attrs.has('inert'), true);
+  assert.equal(script.attrs.has('inert'), false);
+  // A node added later is marked on the next apply; a removed one is forgotten.
+  const late = node('DIV');
+  root.children.push(late);
+  plain.isConnected = false;
+  guard.apply();
+  assert.equal(late.attrs.has('inert'), true);
+  guard.release();
+  assert.equal(late.attrs.has('inert'), false);
+  assert.equal(sibling.attrs.has('inert'), false);
+  assert.equal(hostInert.attrs.has('inert'), true, 'the host mark survives');
 });
