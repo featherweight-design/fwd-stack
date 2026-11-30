@@ -1,7 +1,7 @@
 # @fwd-stack/copy-editor
 
-Staging-only on-page copy editor. This release holds the core logic and an optional copy walker.
-No UI and no server handlers yet.
+Staging-only on-page copy editor. Core logic, an optional copy walker, server handlers and the
+client engine. No editor UI yet.
 
 Shipped as TypeScript source. Entries:
 
@@ -36,3 +36,48 @@ Attempt limit: every editor gets 10 submit attempts of any outcome per 60s (in m
 Success limit: the default is one submit per editor per 60s, in memory per process; the slot is held before dispatch and released if the dispatch fails. A custom `hooks.rateLimit` cannot be released, so it is called only after the size, parse and row checks pass, just before dispatch, and it counts every attempt that reaches dispatch. A throwing or hanging limiter (5s timeout) fails closed with 503. A throwing `validate` is a 500 reported by tag.
 
 Status: answers are reused per branch for 5s so polling does not burn the token's API quota. `status` returns `{ state, prUrl? }` where `state` is `none`, `running`, `pr`, `failed` or `error`. `error` means GitHub answered with a non-OK status or the call failed; the HTTP status number goes to `hooks.report`, never the body. The run lookup reads the latest 100 runs and matches `display_title` split on whitespace for a token equal to the branch, so the workflow must set `run-name: copy-edit ${{ inputs.branch }}` (or any title that has the branch as its own word).
+
+## Client engine
+
+`@fwd-stack/copy-editor/client` is the engine the editor UI builds on. React is an optional peer
+(`>=18`), used only by the hooks. It imports neither the walker, the server entry, `node:fs` nor
+`typescript`.
+
+- `createMatcher`, `matchText`, `matchWithValues`: find the row for a DOM string. Exact text wins,
+  then `{name}` fills. Two candidates means no match. A row made only of placeholders matches by
+  exact text only. Fill matching is linear (each placeholder takes at least one character, no regex
+  backtracking) and indexed by leading and trailing character. `matcherFor(rows)` caches the index
+  per rows array and reuses it for an equal copy. `values` has no prototype.
+- `fillTemplate`: put values back into a template. It only computes a string. Apply it with
+  `textContent`, an attribute or a `value` setter, never `innerHTML` or `eval`; the kit has no DOM
+  write path.
+- `scanDom(root, rows)`: text nodes and the `placeholder`, `title`, `alt` and `aria-label`
+  attributes that match a row. Text inside script, style, template and textarea is skipped; their
+  attributes are still scanned. Pass `{ matcher }` to reuse a prebuilt one.
+- `data-copy-editor-exempt`: put it on your own chrome. The scan skips the whole subtree.
+- `createEditStore(storageKey)`: pending edits in `localStorage`. Pass a versioned key of your own.
+  Storage wins for everything except edits that failed to save, so another tab's save, removal or
+  clear shows up here and a failed save is never overwritten. `persistence()` is `saved`,
+  `unsaved` (an edit exists only in memory) or `blocked` (storage holds a payload from another
+  version, which is never overwritten). `get()` has no prototype. `reconcile(rows)` drops edits
+  whose row changed; call it only with rows the server returned, since an empty or missing list
+  is a no-op.
+- `createApiClient({ basePath, timeoutMs })`: `rows()`, `submit(edits)`, `status(branch)` return
+  `{ ok, data }` or `{ ok: false, error }`. Each request times out after `timeoutMs` (default
+  10 s) as `network`. The submit body carries only `key`, `from` and `to`. Error kinds:
+  `bad-request` (400), `unauthorized` (401 and 403), `not-found` (404), `stale` (409),
+  `too-large` (413), `rejected` (422), `rate-limited` (429, with `retryAfter` from digits or an
+  HTTP date, clamped to an hour), `unavailable` (5xx), `network` (fetch threw or timed out) and
+  `unexpected` (any other status, or a 200 with a body we do not recognise). The client-side
+  guards add `not-ready` and `unsaved`. Only the first 64 KiB of a 409 or 422 body is read.
+- `useRows` reports `hidden` on a 404 and goes back to `loading` when the client changes.
+- `useSubmit(client, store, rows)` sends the store's pending edits, not a list you pass. It is
+  refused with `not-ready` unless `rows` is `ready` (do not mount the tray when rows are `hidden`,
+  `loading` or `error`) and with `unsaved` unless `persistence()` is `saved` or you call
+  `submit(true)`. An accepted submit removes the sent edits from the store, so a second submit
+  sends nothing.
+- `useStatus` / `pollStatus` retry network errors, 429 (waiting out `retryAfter`) and 5xx up to 3 in
+  a row, then surface the error. Only `pr`, `failed` and `error` from the server end the poll.
+  After `maxPolls` (default 200) or `deadlineMs` (default 10 minutes) the result is
+  `{ phase: 'timeout' }`.
+- `CopyEditorStrings`: every UI string, supplied by the host.
