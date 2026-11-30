@@ -122,14 +122,16 @@ test('stale pending edit is dropped when the row text changed', () => {
 });
 
 test('stored data with a different version or bad shape is ignored', () => {
-  assert.deepEqual(parseStored('{"v":2,"edits":{}}'), {});
-  assert.deepEqual(parseStored('not json'), {});
-  assert.deepEqual(parseStored(null), {});
+  assert.equal(parseStored('{"v":2,"edits":{}}').size, 0);
+  assert.equal(parseStored('not json').size, 0);
+  assert.equal(parseStored(null).size, 0);
   assert.deepEqual(
-    parseStored(
-      '{"v":1,"edits":{"a":{"from":1,"to":"x"},"b":{"from":"p","to":"q"}}}',
-    ),
-    { b: { from: 'p', to: 'q' } },
+    [
+      ...parseStored(
+        '{"v":1,"edits":{"a":{"from":1,"to":"x"},"b":{"from":"p","to":"q"}}}',
+      ),
+    ],
+    [['b', { from: 'p', to: 'q' }]],
   );
 });
 
