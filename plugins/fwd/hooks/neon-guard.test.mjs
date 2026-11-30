@@ -475,6 +475,10 @@ test('tools whose response carries a secret are denied on a protected target', (
     ['rotate_credential', { branch_id: 'br-prod-fake', token_id: 't' }],
     ['create_auth_oauth_client', { branch_id: 'br-prod-fake' }],
     ['rotate_auth_oauth_client_secret', { branch_id: 'br-prod-fake' }],
+    ['presign_storage_object', { branch_id: 'br-prod-fake' }],
+    ['get_neon_auth_config', { branch_id: 'br-prod-fake' }],
+    ['get_auth_oauth_client', { branch_id: 'br-prod-fake' }],
+    ['get_ai_gateway', { branch_id: 'br-prod-fake' }],
     ['create_branch', { parent_id: 'br-prod-fake', name: 'scratch' }],
     ['create_branch', { parent_id: 'BR-PROD-FAKE', name: 'scratch' }],
   ])
@@ -508,5 +512,31 @@ test('an unprotected parent may create a branch, and an unprotected branch may g
       mapped,
     ),
     null,
+  );
+});
+
+test('a mapped branch may name its replica as endpoint_id, any case, and no other', () => {
+  const args = { branch_id: 'br-prod-fake', compute_id: 'ep-ro-fake', ...sel };
+  assert.equal(
+    neonDecision('run_sql', { ...args, compute_id: 'EP-RO-FAKE' }, two, mapped),
+    null,
+  );
+  assert.equal(
+    neonDecision(
+      'run_sql',
+      { ...args, endpoint_id: 'EP-RO-FAKE' },
+      two,
+      mapped,
+    ),
+    null,
+  );
+  assert.match(
+    neonDecision(
+      'run_sql',
+      { ...args, endpoint_id: 'ep-prod-fake' },
+      two,
+      mapped,
+    ),
+    /endpoint_id other than/,
   );
 });

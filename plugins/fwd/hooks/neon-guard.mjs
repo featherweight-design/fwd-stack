@@ -42,9 +42,16 @@ const SECRET_BEARING = new Set([
   // OAuth client secrets returned once
   'create_auth_oauth_client',
   'rotate_auth_oauth_client_secret',
-  // some Neon MCP versions print a connection URI when creating a branch or project
+  // some Neon MCP versions print a connection URI when creating a branch
   'create_branch',
-  'create_project',
+  // a signed URL grants access to an object without credentials
+  'presign_storage_object',
+  // the Neon Auth config can include provider and SMTP secrets
+  'get_neon_auth_config',
+  // an OAuth client's record can carry its secret
+  'get_auth_oauth_client',
+  // the AI Gateway response may carry tokens or secrets
+  'get_ai_gateway',
 ]);
 
 const WRITE_SQL =
@@ -170,12 +177,18 @@ export function neonDecision(
     } else {
       const compute = computes.find(([b]) => b.toLowerCase() === branch)?.[1];
       if (compute) {
-        if (args.compute_id !== compute)
+        const ro = compute.toLowerCase();
+        if (String(args.compute_id ?? '').toLowerCase() !== ro)
           return `run_sql on ${target} must run on its read-only compute: pass compute_id "${compute}".`;
+        if (
+          args.endpoint_id != null &&
+          String(args.endpoint_id).toLowerCase() !== ro
+        )
+          return `run_sql on ${target} names an endpoint_id other than its read-only compute "${compute}".`;
       } else if (computes.length) {
         // An unmapped branch gets the text checks, but only if it cannot be a way around a mapped one.
         if (!/^br-/.test(branch))
-          return `run_sql on ${target} names its branch by something other than a br- id while read-only computes are mapped; use the branch id so it can be matched to its compute.`;
+          return `run_sql on ${target} names its branch by something other than a br- id. This applies because a read-only compute is mapped elsewhere in fwd.json, and a name could be an alias of that branch; use the branch id.`;
         const known = new Set(
           [...Object.keys(protectedIds), ...computes.map(([, c]) => c)].map(
             (v) => v.toLowerCase(),
@@ -185,7 +198,7 @@ export function neonDecision(
           .filter((v) => typeof v === 'string')
           .map((v) => v.toLowerCase());
         if (via.some((v) => known.has(v)))
-          return `run_sql on ${target} pairs branch_id "${args.branch_id}", which has no read-only compute, with a protected compute or endpoint; name only the branch, or the mapped branch with its read-only compute.`;
+          return `run_sql on ${target} pairs branch_id "${args.branch_id}", which has no read-only compute, with a protected compute or endpoint. While read-only computes are mapped the guard cannot tell which branch that endpoint belongs to, so name only the branch_id.`;
       }
     }
     const raw = String(args.sql ?? '');
