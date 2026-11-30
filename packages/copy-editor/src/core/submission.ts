@@ -50,7 +50,24 @@ export function checkEdits(
   validate: CopyHost['validate'],
 ):
   | { ok: true }
-  | { ok: false; status: 404 | 409 | 422; key: string; reasons: string[] } {
+  | {
+      ok: false;
+      status: 400 | 404 | 409 | 422;
+      key: string;
+      reasons: string[];
+    } {
+  const seen = new Set<string>();
+  for (const edit of edits) {
+    if (seen.has(edit.key)) {
+      return {
+        ok: false,
+        status: 400,
+        key: edit.key,
+        reasons: ['duplicate key'],
+      };
+    }
+    seen.add(edit.key);
+  }
   for (const edit of edits) {
     const row = rows.get(edit.key);
     if (!row) {
@@ -71,6 +88,9 @@ export function checkEdits(
     }
     if (edit.from !== row.text) {
       return { ok: false, status: 409, key: edit.key, reasons: ['stale edit'] };
+    }
+    if (edit.to === edit.from) {
+      return { ok: false, status: 422, key: edit.key, reasons: ['no change'] };
     }
     const reasons = validate(row, edit.to);
     if (reasons.length > 0) {

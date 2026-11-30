@@ -1,13 +1,16 @@
 /** RFC 4180 parse. Quoted fields may hold commas, quotes and newlines. */
-export function parseCsv(text: string): string[][] {
+export function parseCsv(input: string): string[][] {
+  const text = input.startsWith('\uFEFF') ? input.slice(1) : input;
   const rows: string[][] = [];
   let row: string[] = [];
   let field = '';
   let quoted = false;
   let pending = false; // anything seen in the current record
+  let atStart = true; // at the first character of a field
   const endField = () => {
     row.push(field);
     field = '';
+    atStart = true;
   };
   const endRow = () => {
     if (pending) {
@@ -16,6 +19,7 @@ export function parseCsv(text: string): string[][] {
     }
     row = [];
     pending = false;
+    atStart = true;
   };
   for (let i = 0; i < text.length; i++) {
     const c = text[i]!;
@@ -30,9 +34,10 @@ export function parseCsv(text: string): string[][] {
       } else {
         field += c;
       }
-    } else if (c === '"') {
+    } else if (c === '"' && atStart) {
       quoted = true;
       pending = true;
+      atStart = false;
     } else if (c === ',') {
       pending = true;
       endField();
@@ -42,6 +47,7 @@ export function parseCsv(text: string): string[][] {
     } else {
       field += c;
       pending = true;
+      atStart = false;
     }
   }
   endRow();

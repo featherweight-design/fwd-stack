@@ -12,3 +12,13 @@ Shipped as TypeScript source. Entries:
 
 Walker v1 edits plain strings and literal `{name}` placeholder strings. Functions, template
 literals with expressions, arrays of objects and concatenations are read-only rows with a reason.
+
+## Walker limits
+
+Copy must be `export const NAME = {...}` with `NAME` matching the host's include pattern.
+`export default`, `export { x }` lists and non-const exports are not scanned in v1.
+
+## Sheet
+
+The CSV sheet is for the importer. Do not open an untrusted sheet in a spreadsheet and re-save it:
+cells are written verbatim, with no formula guard.

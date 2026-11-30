@@ -33,7 +33,8 @@ function unwrap(node: ts.Expression): ts.Expression {
 }
 
 function emit(ctx: Ctx, path: string[], text: string, readOnlyReason?: string) {
-  const key = `${ctx.base}:${ctx.exportName}${path.map((p) => `.${p}`).join('')}`;
+  const esc = (p: string) => p.replaceAll('\\', '\\\\').replaceAll('.', '\\.');
+  const key = `${ctx.base}:${ctx.exportName}${path.map((p) => `.${esc(p)}`).join('')}`;
   if (ctx.seen.has(key)) throw new Error(`Key collision: ${key}`);
   ctx.seen.add(key);
   const row: CopyString = {
@@ -61,8 +62,14 @@ function walk(ctx: Ctx, raw: ts.Expression, path: string[]) {
   if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
     emit(ctx, path, node.text);
   } else if (ts.isObjectLiteralExpression(node)) {
+    const accessors = new Set<string>();
     node.properties.forEach((prop, i) => {
-      if (ts.isPropertyAssignment(prop)) {
+      if (ts.isGetAccessor(prop) || ts.isSetAccessor(prop)) {
+        const name = propName(prop.name) ?? `[${i}]`;
+        if (accessors.has(name)) return; // a get/set pair is one row
+        accessors.add(name);
+        emit(ctx, [...path, name], prop.getText(ctx.sf), 'accessor');
+      } else if (ts.isPropertyAssignment(prop)) {
         const name = propName(prop.name);
         if (name === null) {
           emit(ctx, [...path, `[${i}]`], prop.getText(ctx.sf), 'computed key');
@@ -85,7 +92,9 @@ function walk(ctx: Ctx, raw: ts.Expression, path: string[]) {
     if (nested) ro('array of objects');
     else
       node.elements.forEach((el, i) => {
-        if (ts.isSpreadElement(el)) {
+        if (ts.isOmittedExpression(el)) {
+          // Array hole: skipped.
+        } else if (ts.isSpreadElement(el)) {
           emit(ctx, [...path, String(i)], el.getText(ctx.sf), 'reference');
         } else {
           walk(ctx, el, [...path, String(i)]);

@@ -89,3 +89,23 @@ test('treats empty string as a value, not as missing', () => {
   const c = checkEdits([{ key: 'k1', from: 'Hello', to: '' }], rows(row()), ok);
   assert.equal(c.ok, true);
 });
+
+test('checkEdits rejects duplicate keys with 400', () => {
+  const edit = { key: 'k1', from: 'Hello', to: 'Hi' };
+  const r = checkEdits([edit, { ...edit, to: 'Yo' }], rows(row()), ok);
+  assert.equal(!r.ok && r.status, 400);
+});
+
+test('checkEdits rejects an edit with no change', () => {
+  const r = checkEdits(
+    [{ key: 'k1', from: 'Hello', to: 'Hello' }],
+    rows(row()),
+    ok,
+  );
+  assert.deepEqual(r, {
+    ok: false,
+    status: 422,
+    key: 'k1',
+    reasons: ['no change'],
+  });
+});

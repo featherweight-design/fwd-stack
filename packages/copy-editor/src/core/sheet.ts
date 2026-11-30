@@ -10,7 +10,10 @@ export function toSheet(rows: CopyString[]): string[][] {
   ];
 }
 
-/** Edits for rows whose `next` differs from the row's current text. */
+/**
+ * Edits for rows whose `next` differs from the sheet's own `text` column. `from` comes from that
+ * column, so a stale sheet fails `checkEdits` with 409.
+ */
 export function fromSheet(
   grid: string[][],
   rows: Map<string, CopyString>,
@@ -20,12 +23,15 @@ export function fromSheet(
     throw new Error('sheet header does not match');
   }
   const edits: SubmittedEdit[] = [];
+  const seen = new Set<string>();
   for (const line of body) {
     const key = line[0] ?? '';
-    const row = rows.get(key);
-    if (!row) throw new Error(`unknown key: ${key}`);
-    const next = line[4] ?? row.text;
-    if (next !== row.text) edits.push({ key, from: row.text, to: next });
+    if (!rows.has(key)) throw new Error(`unknown key: ${key}`);
+    if (seen.has(key)) throw new Error(`duplicate key: ${key}`);
+    seen.add(key);
+    const from = line[3] ?? '';
+    const next = line[4] ?? from;
+    if (next !== from) edits.push({ key, from, to: next });
   }
   return edits;
 }

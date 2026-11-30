@@ -60,6 +60,20 @@ test('marks references and spreads read-only, skips non-string leaves', async ()
   }
 });
 
+test('escapes dots so a.b and a with b never collide', async () => {
+  const rows = await byKey();
+  assert.equal(rows.get('home:homeCopy.dot\\.key')?.text, 'Dotted');
+  assert.equal(rows.get('home:homeCopy.dot.key')?.text, 'Nested');
+});
+
+test('emits accessors as read-only keyed by name, skips array holes', async () => {
+  assert.equal(await reason('computed'), 'accessor');
+  const rows = await byKey();
+  assert.equal(rows.get('home:homeCopy.holes.0')?.text, 'One');
+  assert.equal(rows.has('home:homeCopy.holes.1'), false);
+  assert.equal(rows.get('home:homeCopy.holes.2')?.text, 'Three');
+});
+
 test('produces unique keys across files', async () => {
   const rows = await walkCopy(config);
   assert.equal(new Set(rows.map((r) => r.key)).size, rows.length);
@@ -83,6 +97,34 @@ test('is deterministic across runs', async () => {
   assert.deepEqual(files, [...files].sort());
 });
 
+function importSpecs(text: string): string[] {
+  const patterns = [
+    /\bfrom\s*['"]([^'"]+)['"]/g, // import and export ... from, any line breaks
+    /\bimport\s*['"]([^'"]+)['"]/g, // side-effect import
+    /\b(?:import|require)\s*\(\s*['"]([^'"]+)['"]\s*\)/g, // dynamic
+  ];
+  return patterns.flatMap((p) => [...text.matchAll(p)].map((m) => m[1]!));
+}
+
+test('import matcher sees every import form', () => {
+  const sample = [
+    "import a from 'one';",
+    "import 'two';",
+    "const x = await import('three');",
+    "export * from 'four';",
+    "export {\n  a,\n  b,\n} from\n  'five';",
+    "const y = require('six');",
+  ].join('\n');
+  assert.deepEqual(importSpecs(sample).sort(), [
+    'five',
+    'four',
+    'one',
+    'six',
+    'three',
+    'two',
+  ]);
+});
+
 test('client and server entries never import the walker', () => {
   const src = fileURLToPath(new URL('../src/', import.meta.url));
   const files = readdirSync(src, { recursive: true, encoding: 'utf8' })
@@ -90,11 +132,7 @@ test('client and server entries never import the walker', () => {
     .filter((f) => /\.tsx?$/.test(f) && !f.startsWith('walker/'));
   assert.ok(files.length > 0);
   for (const f of files) {
-    const text = readFileSync(`${src}${f}`, 'utf8');
-    const specs = [...text.matchAll(/from\s+['"]([^'"]+)['"]/g)].map(
-      (m) => m[1]!,
-    );
-    for (const s of specs) {
+    for (const s of importSpecs(readFileSync(`${src}${f}`, 'utf8'))) {
       assert.doesNotMatch(s, /walker|^typescript$/, `${f} imports ${s}`);
     }
   }

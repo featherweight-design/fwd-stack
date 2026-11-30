@@ -27,7 +27,3 @@ export const placeholderRule: Rule = (row, next) => {
   }
   return `placeholders must be exactly: ${want.map((f) => `{${f}}`).join(' ') || 'none'}`;
 };
-
-/** Documented example only. Not exported from the core entry. */
-export const exampleNoEmDashRule: Rule = (_row, next) =>
-  next.includes('—') ? 'no em dashes' : null;

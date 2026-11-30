@@ -19,6 +19,13 @@ export const homeCopy = {
   steps: ['First', 'Second'],
   cards: [{ title: 'One' }, { title: 'Two' }],
   nested: { deep: 'Deep value' },
+  'dot.key': 'Dotted',
+  dot: { key: 'Nested' },
+  get computed() {
+    return 'Got';
+  },
+  // eslint-disable-next-line no-sparse-arrays
+  holes: ['One', , 'Three'],
 } as const;
 
 export const skipped = { ignored: 'Not included' };

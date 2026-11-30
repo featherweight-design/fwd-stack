@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { CopyString } from '../src/core/types.ts';
-import { composeRules, placeholderRule } from '../src/core/validate.ts';
+import {
+  composeRules,
+  placeholderRule,
+  type Rule,
+} from '../src/core/validate.ts';
 
 const row: CopyString = {
   key: 'k',
@@ -12,13 +16,17 @@ const row: CopyString = {
   readOnly: false,
 };
 
+// A host-style example rule, kept here and not shipped.
+const noEmDash: Rule = (_row, next) =>
+  next.includes('\u2014') ? 'no em dashes' : null;
+
 test('composeRules collects every failure', () => {
-  const validate = composeRules(
-    () => 'one',
-    () => null,
-    () => 'two',
-  );
-  assert.deepEqual(validate(row, 'x'), ['one', 'two']);
+  const validate = composeRules(noEmDash, placeholderRule, () => null);
+  assert.deepEqual(validate(row, 'a \u2014 b'), [
+    'no em dashes',
+    'placeholders must be exactly: {count} {name}',
+  ]);
+  assert.deepEqual(validate(row, '{name} {count}'), []);
 });
 
 test('placeholderRule rejects a missing placeholder', () => {
