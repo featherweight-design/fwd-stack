@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import { readdirSync, readFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { walkCopy } from '../src/walker/index.ts';
@@ -86,6 +88,24 @@ test('errors on a key collision instead of overwriting', async () => {
   await assert.rejects(
     walkCopy({ root: `${fixtures}collide`, include: /Copy$/ }),
     /Key collision/,
+  );
+});
+
+test('only export const is scanned; export let and export var are ignored', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'walker-const-'));
+  writeFileSync(
+    join(root, 'a.ts'),
+    [
+      "export const goodCopy = { title: 'Hi' };",
+      "export let letCopy = { title: 'No' };",
+      "export var varCopy = { title: 'No' };",
+      '',
+    ].join('\n'),
+  );
+  const rows = await walkCopy({ root, include: /Copy$/ });
+  assert.deepEqual(
+    rows.map((r) => r.key),
+    ['a:goodCopy.title'],
   );
 });
 

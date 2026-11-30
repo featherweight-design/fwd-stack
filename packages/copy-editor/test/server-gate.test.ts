@@ -18,6 +18,21 @@ test('404 when environment is not staging', async () => {
   await expect404(h.rows(get()));
 });
 
+test('404 when env vars say staging but environment() says other (no env var fallback)', async () => {
+  const keys = ['VERCEL_ENV', 'NODE_ENV', 'APP_ENV', 'COPY_EDITOR_ENV'];
+  const saved = keys.map((k) => [k, process.env[k]] as const);
+  for (const k of keys) process.env[k] = 'staging';
+  try {
+    const h = createHandlers(makeHost({ environment: () => 'other' }));
+    await expect404(h.rows(get()));
+  } finally {
+    for (const [k, v] of saved) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+});
+
 test('404 when host is not on the allowlist', async () => {
   const h = createHandlers(makeHost());
   await expect404(h.rows(get('prod.example.test')));

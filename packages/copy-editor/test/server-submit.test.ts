@@ -68,6 +68,39 @@ test('submit 409 on stale edit and nothing is dispatched', async () => {
   assert.equal(calls.length, 0);
 });
 
+test('two editors on the same row: the second submit with the old base text is 409', async () => {
+  let text = 'Hello';
+  const host = makeHost({
+    listStrings: async () => [
+      {
+        key: 'k1',
+        file: 'a.ts',
+        text,
+        fills: [],
+        context: 'a',
+        readOnly: false,
+      },
+    ],
+    isEditor: async (req) => ({ id: req.headers.get('x-editor') ?? 'a' }),
+  });
+  const { impl, calls } = stubFetch();
+  const h = createHandlers(host, impl);
+  const first = await h.submit(
+    post({ edits: [{ key: 'k1', from: 'Hello', to: 'Hi' }] }, undefined, {
+      'x-editor': 'a',
+    }),
+  );
+  assert.equal(first.status, 202);
+  text = 'Hi'; // the first editor's change has merged
+  const second = await h.submit(
+    post({ edits: [{ key: 'k1', from: 'Hello', to: 'Hey' }] }, undefined, {
+      'x-editor': 'b',
+    }),
+  );
+  assert.equal(second.status, 409);
+  assert.equal(calls.length, 1);
+});
+
 test('submit 422 on house rule failure', async () => {
   const host = makeHost({ validate: () => ['no'] });
   const r = await createHandlers(host, stubFetch().impl).submit(

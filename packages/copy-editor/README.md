@@ -1,22 +1,28 @@
 # @fwd-stack/copy-editor
 
-Staging-only on-page copy editor. Core logic, an optional copy walker, server handlers and the
-client engine. No editor UI yet.
+Staging-only on-page copy editor. Core logic, an optional copy walker, server handlers, a client
+engine and the on-page editor UI.
 
 Shipped as TypeScript source. Entries:
 
 - `@fwd-stack/copy-editor/core`: types, submission parsing, validation rules, sheet and CSV helpers.
-  Runtime-neutral; imports neither `node:fs` nor `typescript`.
+  Runtime-neutral; imports neither `node:fs` nor `typescript`. See "Core helpers" below.
 - `@fwd-stack/copy-editor/walker`: Node-only adapter that reads copy files into rows. Needs the
   optional `typescript` peer. Imported from this entry only.
 
-Walker v1 edits plain strings and literal `{name}` placeholder strings. Functions, template
-literals with expressions, arrays of objects and concatenations are read-only rows with a reason.
+Walker v1 edits plain strings and literal `{name}` placeholder strings. These become read-only rows
+with a reason: functions (arrow, function expressions, methods), template literals with
+expressions, arrays of objects, concatenations, references (identifiers, property or element
+access, shorthand properties, spreads), accessors (a get/set pair is one row), computed keys and
+anything else the walker does not recognise. Numeric, boolean and null leaves are skipped silently:
+no row at all. This is the reconciled v1 scope; the plan's "everything else is read-only" is
+narrower in practice, because those leaves are not copy.
 
 ## Walker limits
 
 Copy must be `export const NAME = {...}` with `NAME` matching the host's include pattern.
-`export default`, `export { x }` lists and non-const exports are not scanned in v1.
+`export default`, `export { x }` lists and `export let` or `export var` are not scanned in v1; the
+walker checks the `const` flag, so only `export const` is read.
 
 ## Sheet
 
@@ -35,12 +41,12 @@ Attempt limit: every editor gets 10 submit attempts of any outcome per 60s (in m
 
 Success limit: the default is one submit per editor per 60s, in memory per process; the slot is held before dispatch and released if the dispatch fails. A custom `hooks.rateLimit` cannot be released, so it is called only after the size, parse and row checks pass, just before dispatch, and it counts every attempt that reaches dispatch. A throwing or hanging limiter (5s timeout) fails closed with 503. A throwing `validate` is a 500 reported by tag.
 
-Status: answers are reused per branch for 5s so polling does not burn the token's API quota. `status` returns `{ state, prUrl? }` where `state` is `none`, `running`, `pr`, `failed` or `error`. `error` means GitHub answered with a non-OK status or the call failed; the HTTP status number goes to `hooks.report`, never the body. The run lookup reads the latest 100 runs and matches `display_title` split on whitespace for a token equal to the branch, so the workflow must set `run-name: copy-edit ${{ inputs.branch }}` (or any title that has the branch as its own word).
+Status: answers are reused per branch for 5s so polling does not burn the token's API quota. `status` returns `{ state, prUrl? }` where `state` is `none`, `running`, `pr`, `failed` or `error`. `error` means GitHub answered with a non-OK status or the call failed; the HTTP status number goes to `hooks.report`, never the body. The run lookup reads up to three pages of 100 runs and matches `display_title` split on whitespace for a token equal to the branch, so the workflow must set `run-name: copy-edit ${{ inputs.branch }}` (or any title that has the branch as its own word).
 
 ## Client engine
 
 `@fwd-stack/copy-editor/client` is the engine the editor UI builds on. React is an optional peer
-(`>=18`), used only by the hooks. It imports neither the walker, the server entry, `node:fs` nor
+(`>=18`), used by the hooks and the UI. It imports neither the walker, the server entry, `node:fs` nor
 `typescript`.
 
 - `createMatcher`, `matchText`, `matchWithValues`: find the row for a DOM string. Exact text wins,
@@ -80,7 +86,7 @@ Status: answers are reused per branch for 5s so polling does not burn the token'
   a row, then surface the error. Only `pr`, `failed` and `error` from the server end the poll.
   After `maxPolls` (default 200) or `deadlineMs` (default 10 minutes) the result is
   `{ phase: 'timeout' }`.
-- `CopyEditorStrings`: every UI string, supplied by the host.
+- `CopyEditorStrings`: every UI string, supplied by the host (see "Strings").
 
 ## UI
 
@@ -102,8 +108,7 @@ import '@fwd-stack/copy-editor/client/theme.css';
 
 - Props: `strings` (every visible string, no defaults), `basePath` (and optional `paths` to rename
   `rows`, `submit`, `status`), `storageKey`, `children`.
-- String keys added for confirms and load errors: `discardAsk`, `keepEditing`, `discard`, `clearAsk`,
-  `loadFailed`, `retry`.
+- Strings: every key below is required and the kit ships no defaults (see "Strings").
 - String tokens: `{n}` in `trayTitle` and `rateLimited`, `{key}` in `stale`.
 - React is an optional peer dependency (`>=18`). The UI and the hooks need it; `core`, `walker` and
   `server` do not.
@@ -153,7 +158,106 @@ has no keyboard, so it reaches the same result with taps and on-screen controls.
   `react`, `react-dom` and `playwright`, which the kit does not depend on. Set `E2E_ESBUILD`,
   `E2E_REACT_MODULES` (a `node_modules` holding react and react-dom) and `E2E_PLAYWRIGHT` to
   existing installs, then `node packages/copy-editor/e2e/probe.mjs`.
-  \=======
+
+## Host contract
+
+The kit owns no copy format, identity provider or house rules. The host passes one `CopyHost` to
+`createHandlers(host, fetchImpl?)`. There are no defaults for the gate fields; a host that omits
+`environment` does not typecheck (a type-level test keeps it so).
+
+| Field          | Type                                                | Meaning                                                                                         |
+| -------------- | --------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| `listStrings`  | `() => Promise<CopyString[]>`                       | Current rows. Called on every rows, submit and status check; the workflow re-runs it.           |
+| `applyEdits`   | `(edits: SubmittedEdit[]) => Promise<ChangeSet>`    | Writes the edits to the copy files. Runs in the workflow, never in the server.                  |
+| `validate`     | `(row, next) => string[]`                           | House rules. `[]` is valid; any reason makes the submit 422.                                    |
+| `isEditor`     | `(req: Request) => Promise<{ id: string } \| null>` | Resolves the editor from your identity provider. `null` or a throw is a 404.                    |
+| `environment`  | `(req: Request) => 'staging' \| 'other'`            | Explicit decision. Only `'staging'` opens the gate.                                             |
+| `stagingHosts` | `readonly string[]`                                 | Exact host allowlist, compared to the hostname of `req.url` (case-insensitive).                 |
+| `target`       | `{ repo, workflowFile, baseBranch, rateKey? }`      | `repo` is `owner/name`; `workflowFile` is the template's file name; `rateKey` is optional.      |
+| `hooks`        | `{ report?(tag, err), rateLimit?(id) }`, optional   | `report` gets a tag and the error, never a body. `rateLimit` returns `null` or seconds to wait. |
+| `userAgent`    | `string`                                            | Sent on GitHub API calls.                                                                       |
+| `tokenEnvName` | `string`                                            | Name of the env var holding the dispatch token (actions write only).                            |
+| `maxBodyBytes` | `number`, optional                                  | Submit body cap, default 256 KiB.                                                               |
+
+Fail closed: the gate needs all three of `environment(req) === 'staging'`, a request host on
+`stagingHosts`, and an `isEditor` identity. A missing or throwing host call, an empty identity id,
+or an unparsable URL is an empty 404. An environment variable never opens the gate: only
+`host.environment` decides, and a label alone is not enough without the allowlist.
+
+## Core helpers
+
+From `@fwd-stack/copy-editor/core`:
+
+- `composeRules(...rules)`: turns `Rule[]` (`(row, next) => string | null`) into a `validate` that
+  collects every failure.
+- `placeholderRule`: `next` must contain exactly the row's `{name}` fills, in any order.
+- `extractFills(text)`: the literal `{name}` placeholder names in a string, in order, repeats kept.
+
+A house rule is a plain `Rule`. The kit ships none; for example:
+
+```ts
+import {
+  composeRules,
+  placeholderRule,
+  type Rule,
+} from '@fwd-stack/copy-editor/core';
+
+const noEmDash: Rule = (_row, next) =>
+  next.includes('\u2014') ? 'no em dashes' : null;
+
+export const validate = composeRules(noEmDash, placeholderRule);
+```
+
+## Strings
+
+`CopyEditorStrings` has these 34 keys, all required (`STRING_KEYS` lists them). `{n}` is filled in
+`trayTitle` and `rateLimited`; `{key}` in `stale`.
+
+| Key                                            | Purpose                                                 |
+| ---------------------------------------------- | ------------------------------------------------------- |
+| `edit`, `editing`, `hint`                      | Start button, editing-mode label, targeting hint        |
+| `save`, `cancel`, `remove`, `done`, `close`    | Editor and bar buttons                                  |
+| `current`, `draft`                             | Labels for the live text and the draft in the editor    |
+| `readOnly`                                     | Notice on a read-only row                               |
+| `stale`, `missing`, `extra`                    | Row changed under a draft; placeholder missing or extra |
+| `discardAsk`, `keepEditing`, `discard`         | Discard-changes confirm                                 |
+| `trayTitle`, `empty`, `clear`, `clearAsk`      | Pending tray title, empty state, Clear all and its ask  |
+| `submit`, `submitting`, `waiting`, `opened`    | Submit button and its progress and success notices      |
+| `failed`, `timeout`, `rejected`, `rateLimited` | Failure notices for status, polling, 422 and 429        |
+| `notReady`                                     | Submit refused before rows are ready                    |
+| `unsaved`, `sendAnyway`                        | Storage-failure warning and the override button         |
+| `loadFailed`, `retry`                          | Overlay load error and its Retry button                 |
+
+## Adopting in an app
+
+Install from git, pinned to a tag or SHA, and add the package to Next's `transpilePackages`
+(it ships TypeScript source):
+
+```sh
+pnpm add -D "@fwd-stack/copy-editor@github:featherweight-design/fwd-stack#<tag-or-sha>&path:/packages/copy-editor"
+```
+
+Before 1.0, a breaking change to the host contract bumps the minor version.
+
+- [ ] `isEditor(req)`: map your identity provider's admin claim to `{ id }`.
+- [ ] `environment(req)` and `stagingHosts`: an explicit staging decision plus a host allowlist. An
+      env label helper that maps anything unrecognised to local still needs the allowlist; never
+      rely on the label alone.
+- [ ] `validate`: your house rules through `composeRules`.
+- [ ] Copy root config for the walker (`root`, `include`, `keyPrefix`), or your own `listStrings`
+      and `applyEdits`.
+- [ ] `tokenEnvName`, and the same secret name in the workflow (`COPY_EDITOR_PR_TOKEN` by default,
+      in the `copy-editor` GitHub environment). The PR token needs contents write and pull requests
+      write.
+- [ ] Rate rule: the default is one submit per editor per 60s per process. On a multi-instance host
+      set `hooks.rateLimit` to a shared limiter.
+- [ ] Workflow placeholders: `COPY_PATHS`, `NODE_VERSION`, `HOST_MODULE`, and an install step with
+      `--ignore-scripts` (see "Workflow template").
+- [ ] Build wiring: a step that makes the host module and rows available before build and dev.
+- [ ] Route re-exports: three route files re-exporting `rows`, `status` and `submit`.
+- [ ] `CopyEditorProvider` mounted on staging only, with your own `CopyEditorStrings` object.
+- [ ] GitHub environment set up by hand in the repository settings (see step 5 below).
+- [ ] Read-only rows (functions, templates) are accepted in v1.
 
 ## Workflow template
 
@@ -187,7 +291,7 @@ What the wrapper checks, and fails closed on:
 - Branch: `^copy-edit/[0-9a-z-]{1,80}$`, the same pattern the server generates and checks. A test keeps the two equal.
 - Edits: a JSON array of objects with exactly `key`, `from`, `to` as strings; no duplicate keys; at most 1,000 edits; keys up to 200 characters with no control characters, no leading `/` and no `..` segment in the file part (spaces are allowed because property names are copied as written); text up to 20,000 characters; input up to 65,535 characters.
 - Patch (parsed in both jobs, not scanned): made by `git diff --binary --no-renames`. The exact `\ No newline at end of file` marker is accepted, nothing like it. Every `---` and `+++` line must be `a/<path>` and `b/<path>` for the file header's own path (or `/dev/null` for a new or deleted file), and each hunk is counted against its `@@` line, so anything after a complete hunk that is not the next `diff --git` block is refused. Refused: renames, copies, mode changes, executable files, symlinks, submodules, binary patches, quoted or odd paths, more than 500 files, over 5 MiB, any path outside `COPY_PATHS`, and any path with a segment starting `.git` (so `.git`, `.github`, `.gitattributes`, `.gitmodules`). Paths may use only letters, digits and `_ . / @ -`.
-- Publish: the patch file is opened without following symlinks, checked on the open descriptor (a regular file within the size limit) and read from it. Before applying, `git ls-files -s` must show each target as `100644` or absent, so a tracked symlink, submodule or executable is refused. After staging, `git diff --cached --raw` must show only modes `100644` (or `000000` for a deletion) and each written path must be a regular file on disk. An apply that changes nothing is an error. Output of the status and diff calls is read in full or the run fails. Every git call runs with hooks disabled. After `git apply`, `git status --porcelain=v1 -z --untracked-files=all` must list exactly the validated paths, tracked or not, or the run aborts before committing; the staged paths are then checked again. The PR body's file list and line counts come from the validated patch; `Edits dispatched` is the count the editor sent, and the body says the patch is checked only for path and shape, so a human reviews the diff. Commit and push ignore repo hooks and git config (`core.hooksPath=/dev/null`, `--no-verify`, `GIT_CONFIG_GLOBAL=/dev/null`) and push to an explicit `https://github.com/<repo>.git` URL. The token reaches git through an environment header and `gh` through `GH_TOKEN`, never an argument.
+- Publish: the patch file is opened without following symlinks, checked on the open descriptor (a regular file within the size limit) and read from it. Before applying, `git ls-files -s` must show each target as `100644` or absent, so a tracked symlink, submodule or executable is refused. After staging, `git diff --cached --raw` must show only modes `100644` (or `000000` for a deletion) and each written path must be a regular file on disk. An apply that changes nothing is an error. Output of the status and diff calls is read in full or the run fails. Every git call runs with hooks disabled. After `git apply`, `git status --porcelain=v1 -z --untracked-files=all` must list exactly the validated paths, tracked or not, or the run aborts before committing; the staged paths are then checked again. The PR body's file list and line counts come from the validated patch; `Edits dispatched` is the count the editor sent, and the body says the patch is checked only for path and shape, so a human reviews the diff. Commit and push disable hooks (`core.hooksPath=/dev/null`, `--no-verify`) and drop global and system git config (`GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`); the repository's own `.git/config` still applies. They push to an explicit `https://github.com/<repo>.git` URL. The token reaches git through an environment header and `gh` through `GH_TOKEN`, never an argument.
 - Child processes get an allowlisted environment (`PATH`, `HOME`, locale, `TZ`, `CI`, `TMPDIR`, `RUNNER_TEMP`). They run with a 10 minute timeout; past it the whole process group is killed and the call fails at once, even if a grandchild still holds the output open. Their stderr is never captured, so an error carries only the command and exit code or signal.
 
 Other notes:
@@ -200,5 +304,3 @@ Other notes:
 - No change in the working tree means no patch and no pull request.
 
 Do not add `pull_request_target`, or a `workflow_run` trigger that runs fork code, to this workflow.
-
-> > > > > > > origin/main

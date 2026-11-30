@@ -7,7 +7,8 @@
 //
 // It starts the fixture host app and a stub server, drives a real Chromium at 390x844 (touch) and
 // 1440x900 (mouse), prints a PASS or FAIL line per check, then a capability table. It exits 1 when
-// any check fails and 2 when it cannot run.
+// any check fails and 2 when it cannot run. The committed parity table is in the package README,
+// under "Phone and desktop parity"; update it when a check here changes.
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { ROWS, buildFixture, startFixture } from './fixture.mjs';
