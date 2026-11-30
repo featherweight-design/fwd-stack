@@ -43,6 +43,9 @@ export function prText(input: {
   branch: string;
   actor: string;
   edits: SubmittedEdit[];
+  files?: string[];
+  added?: number;
+  removed?: number;
 }): { title: string; body: string };
 export function parseCopyPaths(value: unknown): RegExp[];
 export function pathAllowed(path: string, globs: RegExp[]): boolean;
@@ -51,6 +54,11 @@ export function parsePatch(
   copyPaths: unknown,
   limits?: Limits,
 ): string[];
+export function parsePatchDetailed(
+  text: unknown,
+  copyPaths: unknown,
+  limits?: Limits,
+): { paths: string[]; added: number; removed: number };
 export function runImportStep(opts: {
   editsJson: unknown;
   branch: unknown;
@@ -78,4 +86,5 @@ export function runPublishStep(opts: {
 export function execRunner(options?: {
   timeoutMs?: number;
   maxStdoutBytes?: number;
+  cwd?: string;
 }): Runner;

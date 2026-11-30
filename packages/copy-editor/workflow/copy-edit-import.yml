@@ -10,6 +10,16 @@
 #            against COPY_PATHS, applies it, commits only those paths, pushes and opens the PR.
 #            This is the only job that has the token.
 #
+# What protects the PR token. Read this before anything else.
+# - The token is an ENVIRONMENT secret, not a repository secret. The `publish` job runs under
+#   `environment: copy-editor`, and that environment has a deployment branch policy limited to the
+#   default branch. A person with write access can dispatch this workflow on another branch with an
+#   edited copy of this file, and that copy can skip every check below. It still cannot reach the
+#   token, because GitHub refuses the environment to a run from a branch the policy does not allow.
+#   The checks inside this file are defence in depth, not the protection.
+# - The `import` job holds no secret at all, so code that runs there (your host module, a
+#   dependency, an install script) has nothing to steal, on any branch.
+#
 # Rules this file keeps. Do not loosen them.
 # - Inputs and secrets reach scripts only through `env:`. No `${{ }}` appears inside a `run:` body.
 #   The one interpolation of an input outside `env:` is `run-name` (and the concurrency group), which
@@ -100,8 +110,10 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
 
-      # PARAMETER: replace this step with the install your host module needs (for example
-      # pnpm install --frozen-lockfile). It fails until you do, so it cannot be skipped by mistake.
+      # PARAMETER: replace this step with the install your host module needs. Use a frozen
+      # lockfile and turn install scripts off (for example
+      # pnpm install --frozen-lockfile --ignore-scripts, or npm ci --ignore-scripts), because this
+      # job runs install and host code. It fails until you do, so it cannot be skipped by mistake.
       - name: Install dependencies
         run: |
           echo "Replace this step with your install command" >&2
@@ -125,6 +137,10 @@ jobs:
 
   publish:
     needs: import
+    # PARAMETER: the name of the environment that holds the token secret. It must restrict
+    # deployment branches to the default branch. Environment names cannot use the env context, so
+    # this is a literal.
+    environment: copy-editor
     if: needs.import.outputs.changed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10

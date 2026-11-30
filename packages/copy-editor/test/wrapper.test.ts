@@ -1,5 +1,13 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { after, test } from 'node:test';
@@ -16,6 +24,7 @@ import {
   parseCopyPaths,
   parseEdits,
   parsePatch,
+  parsePatchDetailed,
   prText,
   runImportStep,
   runPublishStep,
@@ -61,6 +70,13 @@ function fakeRun(opts: { names?: string; patch?: string } = {}) {
     if (out)
       await writeFile(out.slice('--output='.length), opts.patch ?? PATCH);
     if (cmd === 'git' && args.includes('--name-only')) return opts.names ?? '';
+    if (cmd === 'git' && args.includes('status')) {
+      return (opts.names ?? '')
+        .split('\0')
+        .filter((p) => p !== '')
+        .map((p) => ` M ${p}\0`)
+        .join('');
+    }
     return '';
   };
   return { run, calls };
@@ -519,6 +535,66 @@ test('parsePatch refuses renames, copies, mode changes, symlinks, submodules and
   });
 });
 
+const EVIL = [
+  '--- a/.github/workflows/x.yml',
+  '+++ b/.github/workflows/x.yml',
+  '@@ -0,0 +1 @@',
+  '+evil',
+];
+
+test('parsePatch refuses file headers and data after a complete hunk', () => {
+  const cases: [string, string][] = [
+    [`${PATCH}${EVIL.join('\n')}\n`, 'patch has trailing data'],
+    [`${PATCH}junk\n`, 'patch has trailing data'],
+    [`${PATCH}+extra\n`, 'patch has trailing data'],
+    [`${PATCH}\n`, 'patch has trailing data'],
+    [
+      PATCH.replace('+++ b/copy/a.ts', '+++ b/.github/workflows/x.yml'),
+      'patch file header does not match its path',
+    ],
+    [
+      PATCH.replace('--- a/copy/a.ts', '--- a/copy/other.ts'),
+      'patch file header does not match its path',
+    ],
+    [
+      PATCH.replace('--- a/copy/a.ts', '--- /dev/null'),
+      'patch file header does not match its path',
+    ],
+    [
+      PATCH.replace('+++ b/copy/a.ts', '+++ /dev/null'),
+      'patch file header does not match its path',
+    ],
+    [PATCH.replace('@@ -1 +1 @@', '@@ -1 +1 junk'), 'patch has a bad hunk'],
+    [PATCH.replace('@@ -1 +1 @@', '@@ -1,2 +1 @@'), 'patch hunk is short'],
+    [
+      PATCH.replace('@@ -1 +1 @@\n-old\n+new\n', '@@ -1 +1 @@\n-old\n'),
+      'patch hunk is short',
+    ],
+    [
+      PATCH.replace('-old\n+new\n', '-old\n-old2\n+new\n'),
+      'patch hunk is malformed',
+    ],
+    [PATCH.replace('-old\n', 'old\n'), 'patch hunk is malformed'],
+    [PATCH.replace('@@ -1 +1 @@\n-old\n+new\n', ''), 'patch has no hunks'],
+  ];
+  for (const [patch, message] of cases) {
+    assert.throws(() => parsePatch(patch, PATHS), { message }, message);
+  }
+});
+
+test('parsePatchDetailed counts added and removed lines and allows the no-newline marker', () => {
+  const p = PATCH.replace('+new\n', '+new\n\\ No newline at end of file\n');
+  assert.deepEqual(parsePatchDetailed(p, PATHS), {
+    paths: ['copy/a.ts'],
+    added: 1,
+    removed: 1,
+  });
+  const two = `${PATCH}${PATCH.replaceAll('copy/a.ts', 'copy/b.ts')}`;
+  const d = parsePatchDetailed(two, PATHS);
+  assert.deepEqual(d.paths, ['copy/a.ts', 'copy/b.ts']);
+  assert.equal(d.added, 2);
+});
+
 test('copy path globs: * is one segment, ** crosses, bad globs are refused', () => {
   const g = parseCopyPaths('copy/*.ts\ncopy/**/*.json');
   assert.ok(g.some((re) => re.test('copy/a.ts')));
@@ -568,23 +644,41 @@ test('publish: applies the patch, stages only validated paths, no add -A', async
   await runPublishStep(opts);
   const lines = f.calls.map((c) => [c.cmd, ...c.args].join(' '));
   assert.ok(!lines.some((l) => /\badd (-A|--all|\.)( |$)/.test(l)));
-  assert.ok(lines.some((l) => l === 'git add -- copy/a.ts'));
-  assert.ok(
-    lines.some((l) => l.startsWith('git apply --whitespace=nowarn -- ')),
-  );
+  assert.ok(lines.some((l) => l.endsWith(' add -- copy/a.ts')));
+  assert.ok(lines.some((l) => l.includes(' apply --whitespace=nowarn -- ')));
   const order = f.calls.map((c) =>
     c.args.find((a) =>
-      ['checkout', 'apply', 'add', 'commit', 'push', 'create'].includes(a),
+      [
+        'checkout',
+        'apply',
+        'status',
+        'add',
+        'commit',
+        'push',
+        'create',
+      ].includes(a),
     ),
   );
   assert.deepEqual(order.filter(Boolean), [
     'checkout',
     'apply',
+    'status',
     'add',
     'commit',
     'push',
     'create',
   ]);
+});
+
+test('publish: every git call ignores repo hooks, including checkout', async () => {
+  const { f, opts } = await publishOpts();
+  await runPublishStep(opts);
+  const gits = f.calls.filter((c) => c.cmd === 'git');
+  assert.ok(gits.length >= 6);
+  for (const c of gits) {
+    assert.deepEqual(c.args.slice(0, 2), ['-c', 'core.hooksPath=/dev/null']);
+    assert.equal(c.env['GIT_CONFIG_GLOBAL'], '/dev/null');
+  }
 });
 
 test('publish: commit and push ignore repo hooks and config', async () => {
@@ -661,6 +755,38 @@ test('publish: title and body carry the branch id and never the edit text', asyn
   assert.equal(t.title, `copy-edit: 2 edits (${BRANCH})`);
 });
 
+test('publish: the body counts and file list come from the validated patch', async () => {
+  const { f, opts } = await publishOpts();
+  await runPublishStep(opts);
+  const pr = f.calls.find((c) => c.cmd === 'gh')!;
+  const body = pr.args[pr.args.indexOf('--body') + 1]!;
+  assert.ok(body.includes('Files changed: 1'));
+  assert.ok(body.includes('Patch: +1 -1 lines'));
+  assert.ok(body.includes('- `copy/a.ts`'));
+  assert.ok(body.includes('Edits dispatched: 1'));
+});
+
+test('publish: the patch file must be a regular file within the size limit', async () => {
+  const dir = await mkdtemp(join(scratch, 'lst-'));
+  const real = join(dir, 'real.patch');
+  await writeFile(real, PATCH);
+  const link = join(dir, 'link.patch');
+  await symlink(real, link);
+  for (const patchFile of [link, dir, join(dir, 'missing.patch')]) {
+    const { f, opts } = await publishOpts({ patchFile });
+    await assert.rejects(runPublishStep(opts), {
+      message: 'patch file is not a regular file',
+    });
+    assert.equal(f.calls.length, 0);
+  }
+  const { f, opts } = await publishOpts({
+    patchFile: real,
+    limits: { ...LIMITS, maxPatchBytes: 10 },
+  });
+  await assert.rejects(runPublishStep(opts), { message: 'patch too large' });
+  assert.equal(f.calls.length, 0);
+});
+
 // Real child process.
 
 test('the real runner gives a child only the env it is handed', async () => {
@@ -708,87 +834,255 @@ test('the real runner kills a child past the timeout and survives verbose output
   assert.ok(out.length >= 1000 && out.length < 3000000);
 });
 
-// Template lint over the YAML text.
+test('a timeout kills grandchildren and does not wait for a stdio-holding one', async () => {
+  const dir = await mkdtemp(join(scratch, 'gc-'));
+  const marker = join(dir, 'alive');
+  const grand = `setTimeout(() => require('fs').writeFileSync(${JSON.stringify(marker)}, 'x'), 1500); setInterval(() => {}, 1000)`;
+  const parent = `require('child_process').spawn(process.execPath, ['-e', ${JSON.stringify(grand)}], { stdio: ['ignore', 'inherit', 'ignore'] }); setInterval(() => {}, 1000)`;
+  const started = Date.now();
+  await assert.rejects(
+    execRunner({ timeoutMs: 200 })(process.execPath, ['-e', parent], {}),
+    { message: `${process.execPath} timed out` },
+  );
+  assert.ok(Date.now() - started < 1400, 'settled at the timeout');
+  await new Promise((r) => setTimeout(r, 2200));
+  await assert.rejects(readFile(marker, 'utf8'), 'the grandchild was killed');
+});
 
-const here = dirname(fileURLToPath(import.meta.url));
+// Real git: no fake runner for the git steps. Only the network calls are stubbed.
+
+function git(cwd: string, ...args: string[]): string {
+  return execFileSync('git', args, {
+    cwd,
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_CONFIG_NOSYSTEM: '1',
+    },
+  });
+}
+
+async function realRepo() {
+  const dir = await mkdtemp(join(scratch, 'repo-'));
+  git(dir, 'init', '-q', '-b', 'main');
+  await mkdir(join(dir, 'copy'), { recursive: true });
+  await writeFile(join(dir, 'copy/a.ts'), 'old\n');
+  git(dir, 'add', '-A');
+  git(
+    dir,
+    '-c',
+    'user.name=t',
+    '-c',
+    'user.email=t@example.com',
+    'commit',
+    '-q',
+    '-m',
+    'base',
+  );
+  const pushes: string[][] = [];
+  const real = execRunner({ cwd: dir });
+  const run: Runner = async (cmd, args, env) => {
+    if (cmd === 'gh' || args.includes('push')) {
+      pushes.push([cmd, ...args]);
+      return '';
+    }
+    return real(cmd, args, env);
+  };
+  return { dir, pushes, run };
+}
+
+async function realOpts(dir: string, run: Runner, patch: string) {
+  const patchFile = join(dir, '..', `p-${Date.now()}-${Math.random()}.patch`);
+  await writeFile(patchFile, patch);
+  return {
+    editsJson: JSON.stringify([edit]),
+    branch: BRANCH,
+    baseBranch: 'main',
+    repo: 'org/app',
+    actor: 'ed1',
+    token: TOKEN,
+    copyPaths: PATHS,
+    patchFile,
+    env: { PATH: process.env['PATH'], HOME: dir },
+    run,
+  };
+}
+
+test('real git: a valid patch is applied, committed on the branch and pushed', async () => {
+  const { dir, pushes, run } = await realRepo();
+  const res = await runPublishStep(await realOpts(dir, run, PATCH));
+  assert.deepEqual(res, { changed: true });
+  assert.equal(git(dir, 'rev-parse', '--abbrev-ref', 'HEAD').trim(), BRANCH);
+  assert.equal(await readFile(join(dir, 'copy/a.ts'), 'utf8'), 'new\n');
+  assert.equal(
+    git(dir, 'show', '--name-only', '--format=', 'HEAD').trim(),
+    'copy/a.ts',
+  );
+  assert.equal(git(dir, 'status', '--porcelain').trim(), '');
+  assert.deepEqual(
+    pushes.map((p) => p[0]),
+    ['git', 'gh'],
+  );
+});
+
+test('real git: a second file block aimed at a workflow is refused and nothing is written', async () => {
+  const { dir, pushes, run } = await realRepo();
+  const evil = `${PATCH}${EVIL.join('\n')}\n`;
+  await assert.rejects(runPublishStep(await realOpts(dir, run, evil)), {
+    message: 'patch has trailing data',
+  });
+  await assert.rejects(readFile(join(dir, '.github/workflows/x.yml'), 'utf8'));
+  assert.equal(git(dir, 'rev-parse', '--abbrev-ref', 'HEAD').trim(), 'main');
+  assert.equal(pushes.length, 0);
+});
+
+test('real git: a mismatched +++ header is refused before git runs', async () => {
+  const { dir, pushes, run } = await realRepo();
+  const bad = PATCH.replace('+++ b/copy/a.ts', '+++ b/.github/workflows/x.yml');
+  await assert.rejects(runPublishStep(await realOpts(dir, run, bad)), {
+    message: 'patch file header does not match its path',
+  });
+  await assert.rejects(readFile(join(dir, '.github/workflows/x.yml'), 'utf8'));
+  assert.equal(pushes.length, 0);
+});
+
+test('real git: a tree with extra changes after apply aborts before the commit', async () => {
+  for (const extra of ['copy/extra.ts', '.github/workflows/x.yml']) {
+    const { dir, pushes, run: base } = await realRepo();
+    const run: Runner = async (cmd, args, env) => {
+      const out = await base(cmd, args, env);
+      if (cmd === 'git' && args.includes('apply')) {
+        await mkdir(dirname(join(dir, extra)), { recursive: true });
+        await writeFile(join(dir, extra), 'x\n');
+      }
+      return out;
+    };
+    await assert.rejects(runPublishStep(await realOpts(dir, run, PATCH)), {
+      message: 'applied patch touched unexpected paths',
+    });
+    assert.equal(git(dir, 'log', '--format=%s').trim(), 'base');
+    assert.equal(pushes.length, 0);
+  }
+});
+
+// Template lint, over the parsed structure of the YAML text. Indentation does not matter.
+
 const yml = await readFile(
-  join(here, '../workflow/copy-edit-import.yml'),
+  join(
+    dirname(fileURLToPath(import.meta.url)),
+    '../workflow/copy-edit-import.yml',
+  ),
   'utf8',
 );
-const lines = yml.split('\n');
-const code = lines.filter((l) => !l.trimStart().startsWith('#')).join('\n');
 
-function jobText(name: string): string {
-  const start = lines.findIndex((l) => l === `  ${name}:`);
-  assert.ok(start >= 0, `job ${name}`);
-  let end = lines.length;
-  for (let i = start + 1; i < lines.length; i++) {
-    if (/^ {0,2}\S/.test(lines[i]!)) {
-      end = i;
-      break;
-    }
-  }
-  return lines.slice(start, end).join('\n');
-}
+type Line = { indent: number; text: string };
+const all: Line[] = yml
+  .split('\n')
+  .filter((l) => l.trim() !== '' && !l.trimStart().startsWith('#'))
+  .map((l) => ({ indent: l.length - l.trimStart().length, text: l.trim() }));
 
-function stepsOf(job: string): string[] {
-  const out: string[] = [];
-  for (const line of job.slice(job.indexOf('    steps:') + 11).split('\n')) {
-    if (/^ {6}- /.test(line)) out.push(line);
-    else if (out.length > 0) out[out.length - 1] += `\n${line}`;
+function childrenOf(lines: Line[], index: number): Line[] {
+  const base = lines[index]!.indent;
+  const out: Line[] = [];
+  for (let i = index + 1; i < lines.length && lines[i]!.indent > base; i++) {
+    out.push(lines[i]!);
   }
   return out;
 }
 
-function runBodies(): string[] {
-  const out: string[] = [];
-  for (let i = 0; i < lines.length; i++) {
-    const m = /^(\s*)(?:- )?run:\s*(.*)$/.exec(lines[i]!);
-    if (!m) continue;
-    const indent = m[1]!.length;
-    let body = m[2]!;
-    if (/^[|>]/.test(body)) {
-      body = '';
-      for (let j = i + 1; j < lines.length; j++) {
-        const l = lines[j]!;
-        if (l.trim() !== '' && l.length - l.trimStart().length <= indent) break;
-        body += `${l}\n`;
-      }
-    }
-    out.push(body);
-  }
-  return out;
+function topBlock(name: string): Line[] {
+  const i = all.findIndex((l) => l.indent === 0 && l.text === `${name}:`);
+  assert.ok(i >= 0, name);
+  return childrenOf(all, i);
 }
+
+/** Lines directly under a block, one level in. */
+function direct(lines: Line[]): string[] {
+  const base = lines[0]!.indent;
+  return lines.filter((l) => l.indent === base).map((l) => l.text);
+}
+
+type Job = { name: string; lines: Line[]; props: string[]; steps: Line[][] };
+const jobsBlock = topBlock('jobs');
+const jobs: Job[] = [];
+for (let i = 0; i < jobsBlock.length; i++) {
+  const l = jobsBlock[i]!;
+  if (l.indent !== jobsBlock[0]!.indent) continue;
+  const lines = childrenOf(jobsBlock, i);
+  const stepsAt = lines.findIndex(
+    (x) => x.indent === lines[0]!.indent && x.text === 'steps:',
+  );
+  const items = childrenOf(lines, stepsAt);
+  const steps: Line[][] = [];
+  for (const it of items) {
+    if (it.indent === items[0]!.indent && it.text.startsWith('- '))
+      steps.push([]);
+    steps[steps.length - 1]!.push(it);
+  }
+  jobs.push({ name: l.text.slice(0, -1), lines, props: direct(lines), steps });
+}
+const job = (name: string): Job => jobs.find((j) => j.name === name)!;
+const text = (lines: Line[]): string => lines.map((l) => l.text).join('\n');
+const bare = (l: Line): string => l.text.replace(/^- /, '');
+
+function runBody(step: Line[]): string | undefined {
+  const i = step.findIndex((l) => /^(- )?run:/.test(l.text));
+  if (i < 0) return undefined;
+  const first = step[i]!;
+  const keyIndent = first.indent + (first.text.startsWith('- ') ? 2 : 0);
+  const value = bare(first).slice('run:'.length).trim();
+  if (!/^[|>]/.test(value)) return value;
+  return text(step.slice(i + 1).filter((l) => l.indent > keyIndent));
+}
+
+const stepUses = (s: Line[]) => /^(?:- )?uses: (\S+)$/.exec(s[0]!.text)?.[1];
 
 test('template has no github expression inside a run block', () => {
-  const bodies = runBodies();
-  assert.ok(bodies.length >= 5);
-  for (const b of bodies) assert.ok(!b.includes('${{'), b);
+  let count = 0;
+  for (const j of jobs) {
+    for (const s of j.steps) {
+      const body = runBody(s);
+      if (body === undefined) continue;
+      count++;
+      assert.ok(!body.includes('${{'), body);
+    }
+  }
+  assert.ok(count >= 5);
   assert.ok(!yml.includes('actions/github-script'));
 });
 
 test('template interpolates inputs only in run-name, the concurrency group and env', () => {
-  const uses = lines.filter(
-    (l) => /\$\{\{\s*inputs\./.test(l) && !l.trimStart().startsWith('#'),
-  );
+  const uses = all.filter((l) => /\$\{\{\s*inputs\./.test(l.text));
   assert.ok(uses.length >= 5);
   for (const l of uses) {
     assert.ok(
-      l === 'run-name: copy-edit ${{ inputs.branch }}' ||
-        l === '  group: copy-edit-import-${{ inputs.branch }}' ||
-        /^ {10}[A-Z_]+: \$\{\{ inputs\.\w+ \}\}$/.test(l),
-      l,
+      l.text === 'run-name: copy-edit ${{ inputs.branch }}' ||
+        l.text === 'group: copy-edit-import-${{ inputs.branch }}' ||
+        /^[A-Z_]+: \$\{\{ inputs\.\w+ \}\}$/.test(l.text),
+      l.text,
     );
   }
-  assert.match(yml, /^run-name: copy-edit \$\{\{ inputs\.branch \}\}$/m);
-  assert.match(yml, /cancel-in-progress: false/);
+  assert.ok(
+    all.some(
+      (l) =>
+        l.indent === 0 && l.text === 'run-name: copy-edit ${{ inputs.branch }}',
+    ),
+  );
+  assert.ok(
+    text(topBlock('concurrency')).includes('cancel-in-progress: false'),
+  );
 });
 
 test('each job starts with the default-branch guard, before any action', () => {
-  for (const name of ['import', 'publish']) {
-    const first = stepsOf(jobText(name))[0]!;
-    assert.ok(first.includes('run:'), `${name} first step runs a script`);
-    assert.ok(!first.includes('uses:'));
+  assert.deepEqual(
+    jobs.map((j) => j.name),
+    ['import', 'publish'],
+  );
+  for (const j of jobs) {
+    const first = text(j.steps[0]!);
+    assert.equal(stepUses(j.steps[0]!), undefined, j.name);
+    assert.ok(runBody(j.steps[0]!) !== undefined);
     assert.ok(first.includes('REF: ${{ github.ref }}'));
     assert.ok(first.includes('github.event.repository.default_branch'));
     assert.ok(first.includes('refs/heads/$BASE_BRANCH'));
@@ -799,54 +1093,84 @@ test('each job starts with the default-branch guard, before any action', () => {
 });
 
 test('placeholders fail loudly and nothing assumes a repo file', () => {
+  const top = direct(topBlock('env'));
   for (const name of ['NODE_VERSION', 'HOST_MODULE', 'COPY_PATHS']) {
-    assert.match(yml, new RegExp(`^  ${name}: REPLACE_ME$`, 'm'));
+    assert.ok(top.includes(`${name}: REPLACE_ME`), name);
   }
-  assert.match(yml, /node-version: \$\{\{ env\.NODE_VERSION \}\}/);
-  assert.ok(!code.includes('.nvmrc'));
-  const install = stepsOf(jobText('import')).find((s) =>
-    s.includes('name: Install dependencies'),
+  assert.ok(
+    all.some((l) => l.text === 'node-version: ${{ env.NODE_VERSION }}'),
+  );
+  assert.ok(!yml.includes('.nvmrc'));
+  assert.ok(!yml.includes('IMPORT_COMMAND'));
+  const install = job('import').steps.find((s) =>
+    text(s).includes('Install dependencies'),
   )!;
-  assert.ok(install.includes('exit 1'));
-  assert.ok(!code.includes('IMPORT_COMMAND'));
+  assert.ok(runBody(install)!.includes('exit 1'));
+  assert.ok(yml.includes('--ignore-scripts'));
 });
 
-test('the import job never references the token secret; publish does exactly once', () => {
-  const imp = jobText('import');
+test('the token secret is referenced once, in the publish job, which declares an environment', () => {
+  const imp = text(job('import').lines);
   assert.ok(!imp.includes('secrets.'));
   assert.ok(!imp.includes('PR_TOKEN'));
-  assert.ok(!imp.includes('COPY_EDITOR_PR_TOKEN'));
   assert.ok(!/GITHUB_TOKEN|github\.token/.test(imp));
-  const secretLines = code.split('\n').filter((l) => l.includes('secrets.'));
+  const secretLines = all.filter((l) => l.text.includes('secrets.'));
   assert.equal(secretLines.length, 1);
-  const pub = jobText('publish');
-  assert.ok(pub.includes('PR_TOKEN: ${{ secrets.COPY_EDITOR_PR_TOKEN }}'));
-  const withToken = stepsOf(pub).filter((s) => s.includes('secrets.'));
+  assert.equal(
+    secretLines[0]!.text,
+    'PR_TOKEN: ${{ secrets.COPY_EDITOR_PR_TOKEN }}',
+  );
+  const pub = job('publish');
+  assert.ok(text(pub.lines).includes('secrets.'));
+  assert.ok(pub.props.includes('environment: copy-editor'));
+  assert.ok(!job('import').props.some((p) => p.startsWith('environment:')));
+  const withToken = pub.steps.filter((s) => text(s).includes('secrets.'));
   assert.equal(withToken.length, 1);
-  assert.ok(withToken[0]!.includes('import-wrapper.mjs publish'));
-  assert.ok(stepsOf(imp).some((s) => s.includes('import-wrapper.mjs import')));
+  assert.ok(runBody(withToken[0]!)!.includes('import-wrapper.mjs publish'));
+  assert.ok(
+    job('import').steps.some((s) =>
+      runBody(s)?.includes('import-wrapper.mjs import'),
+    ),
+  );
+  // The header says what really protects the token.
+  assert.ok(yml.includes('deployment branch policy'));
 });
 
 test('every checkout step sets persist-credentials false', () => {
-  for (const name of ['import', 'publish']) {
-    const checkouts = stepsOf(jobText(name)).filter((s) =>
-      s.includes('actions/checkout@'),
+  for (const j of jobs) {
+    const checkouts = j.steps.filter((s) =>
+      stepUses(s)?.startsWith('actions/checkout@'),
     );
-    assert.equal(checkouts.length, 1, name);
-    assert.match(checkouts[0]!, /^ {10}persist-credentials: false$/m);
+    assert.equal(checkouts.length, 1, j.name);
+    assert.ok(
+      checkouts[0]!.some((l) => l.text === 'persist-credentials: false'),
+    );
   }
 });
 
 test('template is dispatch only, minimal, split in two jobs and pinned', () => {
-  assert.ok(!/pull_request_target|workflow_run/.test(code));
-  assert.match(yml, /^on:\n {2}workflow_dispatch:/m);
-  assert.match(yml, /^permissions:\n {2}contents: read\n/m);
-  for (const name of ['import', 'publish']) {
-    assert.match(jobText(name), /^ {4}permissions:\n {6}contents: read$/m);
+  assert.ok(
+    !/pull_request_target|workflow_run/.test(
+      text(all.filter((l) => !l.text.startsWith('#'))),
+    ),
+  );
+  assert.deepEqual(direct(topBlock('on')), ['workflow_dispatch:']);
+  assert.deepEqual(direct(topBlock('permissions')), ['contents: read']);
+  for (const j of jobs) {
+    const i = j.lines.findIndex(
+      (l) => l.text === 'permissions:' && l.indent === j.lines[0]!.indent,
+    );
+    assert.deepEqual(
+      direct(childrenOf(j.lines, i)),
+      ['contents: read'],
+      j.name,
+    );
   }
-  assert.match(jobText('publish'), /^ {4}needs: import$/m);
-  assert.ok(!jobText('import').includes('needs:'));
-  const uses = [...code.matchAll(/^\s*- uses: (\S+)$/gm)];
-  assert.ok(uses.length >= 6);
-  for (const m of uses) assert.match(m[1]!, /@[0-9a-f]{40}$/);
+  assert.ok(job('publish').props.includes('needs: import'));
+  assert.ok(!job('import').props.some((p) => p.startsWith('needs:')));
+  const uses = jobs
+    .flatMap((j) => j.steps.map(stepUses))
+    .filter((u): u is string => !!u);
+  assert.ok(uses.length >= 7);
+  for (const u of uses) assert.match(u, /@[0-9a-f]{40}$/);
 });

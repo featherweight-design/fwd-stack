@@ -63,7 +63,7 @@ test('status finds a run on the second page', async () => {
   assert.ok(calls[2]!.url.includes('page=2'));
 });
 
-test('status reads at most three pages of runs', async () => {
+test('status reads at most three pages, then reports an error, not none', async () => {
   const { impl, calls } = stubFetch(200, [
     [],
     { workflow_runs: filler(100) },
@@ -72,8 +72,16 @@ test('status reads at most three pages of runs', async () => {
     { workflow_runs: filler(100) },
   ]);
   const r = await createHandlers(makeHost(), impl).status(ask());
-  assert.deepEqual(await r.json(), { state: 'none' });
+  assert.deepEqual(await r.json(), { state: 'error' });
   assert.equal(calls.length, 4);
+});
+
+test('status reports an error when workflow_runs is not an array', async () => {
+  for (const body of [{ workflow_runs: 'x' }, {}, { workflow_runs: null }]) {
+    const { impl } = stubFetch(200, [[], body]);
+    const r = await createHandlers(makeHost(), impl).status(ask());
+    assert.deepEqual(await r.json(), { state: 'error' });
+  }
 });
 
 test('status stops after a short page', async () => {

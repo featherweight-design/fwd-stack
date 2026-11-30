@@ -13,7 +13,7 @@
 // line, a title or a body.
 
 import { spawn } from 'node:child_process';
-import { appendFile, mkdir, readFile } from 'node:fs/promises';
+import { appendFile, lstat, mkdir, readFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -175,18 +175,35 @@ export async function loadHost(modulePath, importer = (url) => import(url)) {
   return host;
 }
 
-/** Pull request title and body. Counts and sanitized keys only; never the edit text. */
-export function prText({ branch, actor, edits }) {
+/**
+ * Pull request title and body. The file list and line counts come from the validated patch; the
+ * keys are the dispatched ones, sanitized. Never the edit text.
+ */
+export function prText({ branch, actor, edits, files = [], added, removed }) {
   const n = edits.length;
   const title = `copy-edit: ${n} edit${n === 1 ? '' : 's'} (${branch})`;
   const shown = edits.slice(0, 20).map((e) => `- \`${safe(e.key, 80)}\``);
   const more = n > 20 ? [`- and ${n - 20} more`] : [];
+  const changed = files.slice(0, 20).map((f) => `- \`${safe(f, 120)}\``);
+  const moreFiles =
+    files.length > 20 ? [`- and ${files.length - 20} more`] : [];
+  const counts =
+    typeof added === 'number' && typeof removed === 'number'
+      ? [`Patch: +${added} -${removed} lines`]
+      : [];
   const body = [
     `Copy edit submitted by ${safe(actor, 64) || 'unknown'}.`,
     '',
     `Branch: ${branch}`,
-    `Edits: ${n}`,
+    `Edits dispatched: ${n}`,
+    `Files changed: ${files.length}`,
+    ...counts,
     '',
+    'Files in the patch:',
+    ...changed,
+    ...moreFiles,
+    '',
+    'Dispatched keys:',
     ...shown,
     ...more,
     '',
@@ -245,18 +262,18 @@ export function pathAllowed(path, globs) {
 }
 
 const FILE_HEADER = /^diff --git a\/(\S+) b\/(\S+)$/;
-const OK_HEADERS = [
-  /^index [0-9a-f]{7,64}\.\.[0-9a-f]{7,64}( 100644)?$/,
-  /^new file mode 100644$/,
-  /^deleted file mode 100644$/,
-];
+const INDEX_LINE = /^index [0-9a-f]{7,64}\.\.[0-9a-f]{7,64}( 100644)?$/;
+const HUNK = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: .*)?$/;
 
 /**
- * Check a patch made by `git diff --binary --no-renames` and return the paths it touches. Refuses
- * renames, copies, mode changes, symlinks, submodules, binary patches, quoted or odd paths, any
- * path outside the allowlist and anything under .git or .github.
+ * Check a patch made by `git diff --binary --no-renames` and return the paths it touches plus the
+ * added and removed line counts. The whole patch is parsed, not scanned: every file header, every
+ * `---`/`+++` line and every hunk line count must fit, so text that looks like a header can only
+ * ever be hunk content. Refuses renames, copies, mode changes, symlinks, submodules, binary
+ * patches, quoted or odd paths, any path outside the allowlist, anything under .git or .github,
+ * and any data after a complete hunk that is not the next file.
  */
-export function parsePatch(text, copyPaths, limits = LIMITS) {
+export function parsePatchDetailed(text, copyPaths, limits = LIMITS) {
   if (typeof text !== 'string' || text.trim() === '') fail('patch is empty');
   if (Buffer.byteLength(text) > limits.maxPatchBytes) fail('patch too large');
   const globs = Array.isArray(copyPaths)
@@ -265,37 +282,86 @@ export function parsePatch(text, copyPaths, limits = LIMITS) {
   const lines = text.split('\n');
   if (lines[lines.length - 1] === '') lines.pop();
   const paths = [];
-  let inFile = false;
-  for (const line of lines) {
-    if (line.startsWith('diff --git ')) {
-      const m = FILE_HEADER.exec(line);
-      if (!m) fail('patch has an unsupported path');
-      if (m[1] !== m[2]) fail('patch has a rename');
-      if (!pathAllowed(m[1], globs))
-        fail(`patch path not allowed ${safe(m[1], 80)}`);
-      if (paths.includes(m[1])) fail('patch repeats a path');
-      paths.push(m[1]);
-      if (paths.length > limits.maxFiles) fail('patch touches too many files');
-      inFile = true;
+  let added = 0;
+  let removed = 0;
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i++];
+    if (!line.startsWith('diff --git ')) {
+      fail(
+        paths.length === 0 ? 'patch is malformed' : 'patch has trailing data',
+      );
+    }
+    const m = FILE_HEADER.exec(line);
+    if (!m) fail('patch has an unsupported path');
+    if (m[1] !== m[2]) fail('patch has a rename');
+    const path = m[1];
+    if (!pathAllowed(path, globs)) {
+      fail(`patch path not allowed ${safe(path, 80)}`);
+    }
+    if (paths.includes(path)) fail('patch repeats a path');
+    paths.push(path);
+    if (paths.length > limits.maxFiles) fail('patch touches too many files');
+
+    let kind = 'modify';
+    while (
+      i < lines.length &&
+      !lines[i].startsWith('--- ') &&
+      !lines[i].startsWith('diff --git ')
+    ) {
+      const h = lines[i++];
+      if (h === 'new file mode 100644') kind = 'new';
+      else if (h === 'deleted file mode 100644') kind = 'delete';
+      else if (!INDEX_LINE.test(h)) fail('patch has an unsupported change');
+    }
+    if (i >= lines.length || lines[i].startsWith('diff --git ')) {
+      // No content lines: only an empty file can be created or deleted this way.
+      if (kind === 'modify') fail('patch has no hunks');
       continue;
     }
-    if (!inFile) fail('patch is malformed');
-    const c = line[0];
-    if (
-      c === ' ' ||
-      c === '+' ||
-      c === '-' ||
-      c === '\\' ||
-      line.startsWith('@@ ')
-    ) {
-      continue; // hunk text; git apply verifies it against the header
+    const minus = lines[i++];
+    const plus = lines[i++] ?? '';
+    const wantMinus = kind === 'new' ? '--- /dev/null' : `--- a/${path}`;
+    const wantPlus = kind === 'delete' ? '+++ /dev/null' : `+++ b/${path}`;
+    if (minus !== wantMinus || plus !== wantPlus) {
+      fail('patch file header does not match its path');
     }
-    if (!OK_HEADERS.some((re) => re.test(line))) {
-      fail('patch has an unsupported change');
+    let hunks = 0;
+    while (i < lines.length && lines[i].startsWith('@@')) {
+      const h = HUNK.exec(lines[i++]);
+      if (!h) fail('patch has a bad hunk');
+      let oldLeft = h[2] === undefined ? 1 : Number(h[2]);
+      let newLeft = h[4] === undefined ? 1 : Number(h[4]);
+      while (oldLeft > 0 || newLeft > 0) {
+        const l = lines[i++];
+        if (l === undefined) fail('patch hunk is short');
+        const c = l[0];
+        if (c === ' ') {
+          oldLeft--;
+          newLeft--;
+        } else if (c === '-') {
+          oldLeft--;
+          removed++;
+        } else if (c === '+') {
+          newLeft--;
+          added++;
+        } else {
+          fail('patch hunk is malformed');
+        }
+        if (oldLeft < 0 || newLeft < 0) fail('patch hunk is malformed');
+      }
+      while (i < lines.length && lines[i].startsWith('\\')) i++;
+      hunks++;
     }
+    if (hunks === 0) fail('patch has no hunks');
   }
   if (paths.length === 0) fail('patch is empty');
-  return paths;
+  return { paths, added, removed };
+}
+
+/** The paths a valid patch touches. See parsePatchDetailed. */
+export function parsePatch(text, copyPaths, limits = LIMITS) {
+  return parsePatchDetailed(text, copyPaths, limits).paths;
 }
 
 function gitEnv(env) {
@@ -409,8 +475,17 @@ export async function runPublishStep(opts) {
   }
   const globs = parseCopyPaths(copyPaths);
   const edits = parseEdits(editsJson, limits);
-  const paths = parsePatch(await readFile(patchFile, 'utf8'), globs, limits);
+  const info = await lstat(patchFile).catch(() => null);
+  if (!info || !info.isFile()) fail('patch file is not a regular file');
+  if (info.size > limits.maxPatchBytes) fail('patch too large');
+  const patch = parsePatchDetailed(
+    await readFile(patchFile, 'utf8'),
+    globs,
+    limits,
+  );
+  const paths = patch.paths;
 
+  // Every git call here ignores repo hooks and signing config, including checkout.
   const git = gitEnv(env);
   const net = authEnv(env, token);
   const quiet = [
@@ -419,16 +494,28 @@ export async function runPublishStep(opts) {
     '-c',
     'commit.gpgsign=false',
   ];
+  const g = (...args) => run('git', [...quiet, ...args], git);
 
-  await run('git', ['checkout', '-b', branch], git);
-  await run('git', ['apply', '--whitespace=nowarn', '--', patchFile], git);
-  await run('git', ['add', '--', ...paths], git);
-  const staged = (
-    await run('git', ['diff', '--cached', '--name-only', '-z'], git)
+  await g('checkout', '-b', branch);
+  await g('apply', '--whitespace=nowarn', '--', patchFile);
+  // The working tree must hold exactly the validated paths and nothing else, tracked or not.
+  const changedPaths = (
+    await g('status', '--porcelain=v1', '-z', '--untracked-files=all')
   )
     .split('\0')
+    .filter((e) => e !== '')
+    .map((e) => e.slice(3));
+  if (changedPaths.length === 0) return { changed: false };
+  if (
+    changedPaths.length !== paths.length ||
+    changedPaths.some((p) => !paths.includes(p))
+  ) {
+    fail('applied patch touched unexpected paths');
+  }
+  await g('add', '--', ...paths);
+  const staged = (await g('diff', '--cached', '--name-only', '-z'))
+    .split('\0')
     .filter((p) => p !== '');
-  if (staged.length === 0) return { changed: false };
   if (
     staged.length !== paths.length ||
     staged.some((p) => !paths.includes(p))
@@ -436,7 +523,14 @@ export async function runPublishStep(opts) {
     fail('applied patch touched unexpected paths');
   }
 
-  const { title, body } = prText({ branch, actor, edits });
+  const { title, body } = prText({
+    branch,
+    actor,
+    edits,
+    files: paths,
+    added: patch.added,
+    removed: patch.removed,
+  });
   await run(
     'git',
     [
@@ -485,8 +579,10 @@ export async function runPublishStep(opts) {
 }
 
 /**
- * Real runner. stderr is never captured, so it cannot reach an error or a log. A child that runs
- * past the timeout is killed. stdout is kept up to a cap; the rest is dropped, not an error.
+ * Real runner. stderr is never captured, so it cannot reach an error or a log. The child leads its
+ * own process group; past the timeout the whole group is killed and the promise settles at once,
+ * so a grandchild that holds stdout open cannot keep it pending. stdout is kept up to a cap; the
+ * rest is dropped, not an error.
  */
 export function execRunner(options = {}) {
   const timeoutMs = options.timeoutMs ?? LIMITS.timeoutMs;
@@ -495,14 +591,27 @@ export function execRunner(options = {}) {
     new Promise((resolveRun, reject) => {
       const child = spawn(cmd, args, {
         env,
+        cwd: options.cwd,
+        detached: true,
         stdio: ['ignore', 'pipe', 'ignore'],
       });
       const chunks = [];
       let size = 0;
-      let timedOut = false;
+      let settled = false;
+      const done = (fn, value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        fn(value);
+      };
       const timer = setTimeout(() => {
-        timedOut = true;
-        child.kill('SIGKILL');
+        try {
+          process.kill(-child.pid, 'SIGKILL');
+        } catch {
+          child.kill('SIGKILL');
+        }
+        child.stdout.destroy();
+        done(reject, new WrapperError(`${cmd} timed out`));
       }, timeoutMs);
       child.stdout.on('data', (d) => {
         if (size < maxStdout) {
@@ -511,18 +620,17 @@ export function execRunner(options = {}) {
         }
       });
       child.on('error', () => {
-        clearTimeout(timer);
-        reject(new WrapperError(`${cmd} could not start`));
+        done(reject, new WrapperError(`${cmd} could not start`));
       });
       child.on('close', (code, signal) => {
-        clearTimeout(timer);
-        if (timedOut) {
-          reject(new WrapperError(`${cmd} timed out`));
-        } else if (code !== 0) {
+        if (code !== 0) {
           const how = signal ? `signal ${signal}` : `exit ${code}`;
-          reject(new WrapperError(`${cmd} ${args[0] ?? ''} failed (${how})`));
+          done(
+            reject,
+            new WrapperError(`${cmd} ${args[0] ?? ''} failed (${how})`),
+          );
         } else {
-          resolveRun(Buffer.concat(chunks).toString('utf8'));
+          done(resolveRun, Buffer.concat(chunks).toString('utf8'));
         }
       });
     });

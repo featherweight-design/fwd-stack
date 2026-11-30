@@ -142,7 +142,7 @@ export async function findStatus(
         typeof data === 'object' && data !== null && 'workflow_runs' in data
           ? data.workflow_runs
           : undefined;
-      if (!Array.isArray(runs)) break;
+      if (!Array.isArray(runs)) return { state: 'error' };
       for (const r of runs as unknown[]) {
         const run = r as {
           display_title?: unknown;
@@ -160,9 +160,10 @@ export async function findStatus(
         if (run.conclusion === 'success') return { state: 'none' };
         return { state: 'failed' };
       }
-      if (runs.length < 100) break;
+      if (runs.length < 100) return { state: 'none' };
     }
-    return { state: 'none' };
+    // Every page was full and none matched: the run may be older than we read. Not "none".
+    return { state: 'error' };
   } catch {
     report(host, 'copy-editor.status', new Error('github request failed'));
     return { state: 'error' };
