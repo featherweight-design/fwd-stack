@@ -21,4 +21,4 @@ export const homeCopy = {
   nested: { deep: 'Deep value' },
 } as const;
 
-export const notCopy = { ignored: 'Not included' };
+export const skipped = { ignored: 'Not included' };

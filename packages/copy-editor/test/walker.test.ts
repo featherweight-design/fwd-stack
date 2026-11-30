@@ -19,7 +19,7 @@ test('emits plain string leaves as editable', async () => {
   assert.equal(rows.get('home:homeCopy.nested.deep')?.readOnly, false);
   assert.equal(rows.get('home:homeCopy.steps.1')?.text, 'Second');
   assert.equal(rows.get('home:homeCopy.summary')?.readOnly, false);
-  assert.equal(rows.has('home:notCopy.ignored'), false);
+  assert.equal(rows.has('home:skipped.ignored'), false);
 });
 
 test('emits literal placeholder strings with fills', async () => {
