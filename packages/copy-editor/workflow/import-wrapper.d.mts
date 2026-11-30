@@ -18,6 +18,7 @@ export type Runner = (
   cmd: string,
   args: string[],
   env: Record<string, string>,
+  options?: { strict?: boolean },
 ) => Promise<string>;
 export type WrapperHost = Pick<
   CopyHost,
@@ -79,6 +80,7 @@ export function runPublishStep(opts: {
   token: unknown;
   copyPaths: unknown;
   patchFile: unknown;
+  cwd?: string;
   run: Runner;
   env?: Env;
   limits?: Limits;

@@ -13,7 +13,8 @@
 // line, a title or a body.
 
 import { spawn } from 'node:child_process';
-import { appendFile, lstat, mkdir, readFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { appendFile, lstat, mkdir, open, readFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -199,6 +200,10 @@ export function prText({ branch, actor, edits, files = [], added, removed }) {
     `Files changed: ${files.length}`,
     ...counts,
     '',
+    'The file list and line counts come from the validated patch. Edits dispatched is the count',
+    'the editor sent. The patch is checked only for path and shape: its content is not compared',
+    'with the edits, so review the diff.',
+    '',
     'Files in the patch:',
     ...changed,
     ...moreFiles,
@@ -263,6 +268,7 @@ export function pathAllowed(path, globs) {
 
 const FILE_HEADER = /^diff --git a\/(\S+) b\/(\S+)$/;
 const INDEX_LINE = /^index [0-9a-f]{7,64}\.\.[0-9a-f]{7,64}( 100644)?$/;
+const NO_NEWLINE = '\\ No newline at end of file';
 const HUNK = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: .*)?$/;
 
 /**
@@ -335,6 +341,7 @@ export function parsePatchDetailed(text, copyPaths, limits = LIMITS) {
       while (oldLeft > 0 || newLeft > 0) {
         const l = lines[i++];
         if (l === undefined) fail('patch hunk is short');
+        if (l === NO_NEWLINE) continue;
         const c = l[0];
         if (c === ' ') {
           oldLeft--;
@@ -350,7 +357,7 @@ export function parsePatchDetailed(text, copyPaths, limits = LIMITS) {
         }
         if (oldLeft < 0 || newLeft < 0) fail('patch hunk is malformed');
       }
-      while (i < lines.length && lines[i].startsWith('\\')) i++;
+      while (i < lines.length && lines[i] === NO_NEWLINE) i++;
       hunks++;
     }
     if (hunks === 0) fail('patch has no hunks');
@@ -434,6 +441,7 @@ export async function runImportStep(opts) {
     'git',
     ['diff', '--cached', '--name-only', '-z'],
     git,
+    STRICT,
   );
   if (names === '') {
     await writeOutput(env, false);
@@ -449,6 +457,29 @@ export async function runImportStep(opts) {
   parsePatch(await readFile(patchOut, 'utf8'), globs, limits);
   await writeOutput(env, true);
   return { changed: true };
+}
+
+const STRICT = { strict: true };
+
+/** Open without following a symlink, check the opened file, read from that descriptor. */
+async function readPatchFile(path, limits) {
+  let handle;
+  try {
+    handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  } catch {
+    fail('patch file is not a regular file');
+  }
+  try {
+    const info = await handle.stat();
+    if (!info.isFile()) fail('patch file is not a regular file');
+    if (info.size > limits.maxPatchBytes) fail('patch too large');
+    const buf = Buffer.alloc(limits.maxPatchBytes + 1);
+    const { bytesRead } = await handle.read(buf, 0, buf.length, 0);
+    if (bytesRead > limits.maxPatchBytes) fail('patch too large');
+    return buf.subarray(0, bytesRead).toString('utf8');
+  } finally {
+    await handle.close();
+  }
 }
 
 /**
@@ -475,15 +506,13 @@ export async function runPublishStep(opts) {
   }
   const globs = parseCopyPaths(copyPaths);
   const edits = parseEdits(editsJson, limits);
-  const info = await lstat(patchFile).catch(() => null);
-  if (!info || !info.isFile()) fail('patch file is not a regular file');
-  if (info.size > limits.maxPatchBytes) fail('patch too large');
   const patch = parsePatchDetailed(
-    await readFile(patchFile, 'utf8'),
+    await readPatchFile(patchFile, limits),
     globs,
     limits,
   );
   const paths = patch.paths;
+  const cwd = opts.cwd ?? process.cwd();
 
   // Every git call here ignores repo hooks and signing config, including checkout.
   const git = gitEnv(env);
@@ -495,17 +524,26 @@ export async function runPublishStep(opts) {
     'commit.gpgsign=false',
   ];
   const g = (...args) => run('git', [...quiet, ...args], git);
+  // status and diff output is checked, so an overflow is an error and not a silent cut.
+  const gStrict = (...args) => run('git', [...quiet, ...args], git, STRICT);
 
   await g('checkout', '-b', branch);
+  // A tracked path that is a symlink, a submodule or executable is refused before anything is
+  // applied. An absent path is a new file.
+  const tracked = await gStrict('ls-files', '-s', '-z', '--', ...paths);
+  for (const entry of tracked.split('\0').filter((e) => e !== '')) {
+    if (entry.split(' ')[0] !== '100644')
+      fail('patch targets a non-regular path');
+  }
   await g('apply', '--whitespace=nowarn', '--', patchFile);
   // The working tree must hold exactly the validated paths and nothing else, tracked or not.
   const changedPaths = (
-    await g('status', '--porcelain=v1', '-z', '--untracked-files=all')
+    await gStrict('status', '--porcelain=v1', '-z', '--untracked-files=all')
   )
     .split('\0')
     .filter((e) => e !== '')
     .map((e) => e.slice(3));
-  if (changedPaths.length === 0) return { changed: false };
+  if (changedPaths.length === 0) fail('applied patch changed nothing');
   if (
     changedPaths.length !== paths.length ||
     changedPaths.some((p) => !paths.includes(p))
@@ -513,7 +551,7 @@ export async function runPublishStep(opts) {
     fail('applied patch touched unexpected paths');
   }
   await g('add', '--', ...paths);
-  const staged = (await g('diff', '--cached', '--name-only', '-z'))
+  const staged = (await gStrict('diff', '--cached', '--name-only', '-z'))
     .split('\0')
     .filter((p) => p !== '');
   if (
@@ -521,6 +559,29 @@ export async function runPublishStep(opts) {
     staged.some((p) => !paths.includes(p))
   ) {
     fail('applied patch touched unexpected paths');
+  }
+  // Only regular files: every staged mode is 100644, or 000000 for a deletion.
+  const raw = (await gStrict('diff', '--cached', '--raw', '--no-renames', '-z'))
+    .split('\0')
+    .filter((e) => e !== '');
+  const modes = new Map();
+  for (let k = 0; k + 1 < raw.length; k += 2) {
+    const m = /^:(\d{6}) (\d{6}) \S+ \S+ [A-Z]$/.exec(raw[k]);
+    if (
+      !m ||
+      !['100644', '000000'].includes(m[1]) ||
+      !['100644', '000000'].includes(m[2])
+    ) {
+      fail('patch changes a file type or mode');
+    }
+    modes.set(raw[k + 1], m[2]);
+  }
+  for (const path of paths) {
+    const mode = modes.get(path);
+    if (mode === undefined) fail('applied patch touched unexpected paths');
+    if (mode === '000000') continue;
+    const info = await lstat(resolve(cwd, path)).catch(() => null);
+    if (!info || !info.isFile()) fail('patch targets a non-regular path');
   }
 
   const { title, body } = prText({
@@ -582,12 +643,12 @@ export async function runPublishStep(opts) {
  * Real runner. stderr is never captured, so it cannot reach an error or a log. The child leads its
  * own process group; past the timeout the whole group is killed and the promise settles at once,
  * so a grandchild that holds stdout open cannot keep it pending. stdout is kept up to a cap; the
- * rest is dropped, not an error.
+ * rest is dropped, unless the call is strict (status and diff), where overflow is an error.
  */
 export function execRunner(options = {}) {
   const timeoutMs = options.timeoutMs ?? LIMITS.timeoutMs;
   const maxStdout = options.maxStdoutBytes ?? LIMITS.maxStdoutBytes;
-  return (cmd, args, env) =>
+  return (cmd, args, env, callOptions = {}) =>
     new Promise((resolveRun, reject) => {
       const child = spawn(cmd, args, {
         env,
@@ -604,17 +665,20 @@ export function execRunner(options = {}) {
         clearTimeout(timer);
         fn(value);
       };
-      const timer = setTimeout(() => {
+      const stop = (message) => {
         try {
           process.kill(-child.pid, 'SIGKILL');
         } catch {
           child.kill('SIGKILL');
         }
         child.stdout.destroy();
-        done(reject, new WrapperError(`${cmd} timed out`));
-      }, timeoutMs);
+        done(reject, new WrapperError(message));
+      };
+      const timer = setTimeout(() => stop(`${cmd} timed out`), timeoutMs);
       child.stdout.on('data', (d) => {
-        if (size < maxStdout) {
+        if (callOptions.strict && size + d.length > maxStdout) {
+          stop(`${cmd} ${args[0] ?? ''} output too large`);
+        } else if (size < maxStdout) {
           chunks.push(d);
           size += d.length;
         }

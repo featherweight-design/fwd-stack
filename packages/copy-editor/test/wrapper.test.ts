@@ -62,7 +62,9 @@ const parentEnv = {
 
 type Call = { cmd: string; args: string[]; env: Record<string, string> };
 
-function fakeRun(opts: { names?: string; patch?: string } = {}) {
+function fakeRun(
+  opts: { names?: string; patch?: string; raw?: string; ls?: string } = {},
+) {
   const calls: Call[] = [];
   const run: Runner = async (cmd, args, env) => {
     calls.push({ cmd, args, env });
@@ -70,6 +72,17 @@ function fakeRun(opts: { names?: string; patch?: string } = {}) {
     if (out)
       await writeFile(out.slice('--output='.length), opts.patch ?? PATCH);
     if (cmd === 'git' && args.includes('--name-only')) return opts.names ?? '';
+    if (cmd === 'git' && args.includes('ls-files')) return opts.ls ?? '';
+    if (cmd === 'git' && args.includes('--raw')) {
+      return (
+        opts.raw ??
+        (opts.names ?? '')
+          .split('\0')
+          .filter((p) => p !== '')
+          .map((p) => `:100644 100644 aaaaaaa bbbbbbb M\0${p}\0`)
+          .join('')
+      );
+    }
     if (cmd === 'git' && args.includes('status')) {
       return (opts.names ?? '')
         .split('\0')
@@ -139,10 +152,13 @@ async function publishOpts(over: Record<string, unknown> = {}) {
   const dir = await mkdtemp(join(scratch, 'pub-'));
   const patchFile = join(dir, 'copy-edit.patch');
   await writeFile(patchFile, PATCH);
+  await mkdir(join(dir, 'copy'), { recursive: true });
+  await writeFile(join(dir, 'copy/a.ts'), 'new\n');
   const f = fakeRun({ names: 'copy/a.ts\0' });
   return {
     f,
     opts: {
+      cwd: dir,
       editsJson: JSON.stringify([edit]),
       branch: BRANCH,
       baseBranch: 'main',
@@ -582,6 +598,29 @@ test('parsePatch refuses file headers and data after a complete hunk', () => {
   }
 });
 
+test('parsePatch accepts the exact no-newline marker, mid-hunk or after it, and nothing like it', () => {
+  const marker = '\\ No newline at end of file';
+  const both = PATCH.replace(
+    '-old\n+new\n',
+    `-old\n${marker}\n+new\n${marker}\n`,
+  );
+  assert.deepEqual(parsePatch(both, PATHS), ['copy/a.ts']);
+  for (const junk of [
+    '\\ other',
+    '\\',
+    '\\ No newline at end of file ',
+    '\\ no newline at end of file',
+  ]) {
+    assert.throws(() => parsePatch(`${PATCH}${junk}\n`, PATHS), {
+      message: 'patch has trailing data',
+    });
+    assert.throws(
+      () => parsePatch(PATCH.replace('-old\n', `-old\n${junk}\n`), PATHS),
+      { message: 'patch hunk is malformed' },
+    );
+  }
+});
+
 test('parsePatchDetailed counts added and removed lines and allows the no-newline marker', () => {
   const p = PATCH.replace('+new\n', '+new\n\\ No newline at end of file\n');
   assert.deepEqual(parsePatchDetailed(p, PATHS), {
@@ -650,6 +689,7 @@ test('publish: applies the patch, stages only validated paths, no add -A', async
     c.args.find((a) =>
       [
         'checkout',
+        'ls-files',
         'apply',
         'status',
         'add',
@@ -661,6 +701,7 @@ test('publish: applies the patch, stages only validated paths, no add -A', async
   );
   assert.deepEqual(order.filter(Boolean), [
     'checkout',
+    'ls-files',
     'apply',
     'status',
     'add',
@@ -720,11 +761,85 @@ test('publish: fails closed when the applied patch touched other paths', async (
   assert.ok(!f.calls.some((c) => c.args.includes('push')));
 });
 
-test('publish: nothing staged means no pull request', async () => {
+test('publish: an apply that changes nothing is an error, not a silent success', async () => {
   const f = fakeRun({ names: '' });
   const { opts } = await publishOpts({ run: f.run });
-  assert.deepEqual(await runPublishStep(opts), { changed: false });
+  await assert.rejects(runPublishStep(opts), {
+    message: 'applied patch changed nothing',
+  });
   assert.ok(!f.calls.some((c) => c.cmd === 'gh' || c.args.includes('push')));
+});
+
+test('publish: tracked symlinks, submodules and executables are refused before apply', async () => {
+  for (const mode of ['120000', '160000', '100755']) {
+    const f = fakeRun({
+      names: 'copy/a.ts\0',
+      ls: `${mode} 1111111111111111111111111111111111111111 0\tcopy/a.ts\0`,
+    });
+    const { opts } = await publishOpts({ run: f.run });
+    await assert.rejects(runPublishStep(opts), {
+      message: 'patch targets a non-regular path',
+    });
+    assert.ok(!f.calls.some((c) => c.args.includes('apply')));
+  }
+});
+
+test('publish: staged modes other than 100644 or deletion are refused before the commit', async () => {
+  for (const raw of [
+    ':100644 120000 aaaaaaa bbbbbbb T\0copy/a.ts\0',
+    ':100644 100755 aaaaaaa bbbbbbb M\0copy/a.ts\0',
+    ':160000 160000 aaaaaaa bbbbbbb M\0copy/a.ts\0',
+  ]) {
+    const f = fakeRun({ names: 'copy/a.ts\0', raw });
+    const { opts } = await publishOpts({ run: f.run });
+    await assert.rejects(runPublishStep(opts), {
+      message: 'patch changes a file type or mode',
+    });
+    assert.ok(!f.calls.some((c) => c.args.includes('commit')));
+  }
+  const missing = fakeRun({ names: 'copy/a.ts\0', raw: '' });
+  const { opts } = await publishOpts({ run: missing.run });
+  await assert.rejects(runPublishStep(opts), {
+    message: 'applied patch touched unexpected paths',
+  });
+});
+
+test('publish: a path that is a symlink or missing in the working tree is refused', async () => {
+  const { f, opts } = await publishOpts();
+  const dir = opts.cwd as string;
+  await rm(join(dir, 'copy/a.ts'));
+  await symlink('/etc/hostname', join(dir, 'copy/a.ts'));
+  await assert.rejects(runPublishStep(opts), {
+    message: 'patch targets a non-regular path',
+  });
+  assert.ok(!f.calls.some((c) => c.args.includes('commit')));
+  await rm(join(dir, 'copy/a.ts'));
+  await assert.rejects(runPublishStep(opts), {
+    message: 'patch targets a non-regular path',
+  });
+});
+
+test('publish: a deletion needs no file on disk', async () => {
+  const del = [
+    'diff --git a/copy/a.ts b/copy/a.ts',
+    'deleted file mode 100644',
+    'index 1111111..0000000',
+    '--- a/copy/a.ts',
+    '+++ /dev/null',
+    '@@ -1 +0,0 @@',
+    '-x',
+    '',
+  ].join('\n');
+  const { opts } = await publishOpts();
+  await writeFile(opts.patchFile, del);
+  await rm(join(opts.cwd as string, 'copy/a.ts'));
+  const fake = fakeRun({
+    names: 'copy/a.ts\0',
+    raw: ':100644 000000 aaaaaaa 0000000 D\0copy/a.ts\0',
+  });
+  assert.deepEqual(await runPublishStep({ ...opts, run: fake.run }), {
+    changed: true,
+  });
 });
 
 test('publish: title and body carry the branch id and never the edit text', async () => {
@@ -764,6 +879,10 @@ test('publish: the body counts and file list come from the validated patch', asy
   assert.ok(body.includes('Patch: +1 -1 lines'));
   assert.ok(body.includes('- `copy/a.ts`'));
   assert.ok(body.includes('Edits dispatched: 1'));
+  assert.ok(body.includes('come from the validated patch'));
+  assert.ok(body.includes('only for path and shape'));
+  assert.ok(body.includes('review the diff'));
+  assert.ok(!/content equals|matches the edits/i.test(body));
 });
 
 test('publish: the patch file must be a regular file within the size limit', async () => {
@@ -849,6 +968,26 @@ test('a timeout kills grandchildren and does not wait for a stdio-holding one', 
   await assert.rejects(readFile(marker, 'utf8'), 'the grandchild was killed');
 });
 
+test('a strict call treats stdout overflow as an error; a plain call keeps what fits', async () => {
+  const big = ['-e', "process.stdout.write('x'.repeat(3000000))"];
+  await assert.rejects(
+    execRunner({ maxStdoutBytes: 1000 })(
+      process.execPath,
+      big,
+      {},
+      { strict: true },
+    ),
+    { message: `${process.execPath} -e output too large` },
+  );
+  const ok = await execRunner({ maxStdoutBytes: 1000 })(
+    process.execPath,
+    ['-e', "process.stdout.write('x'.repeat(500))"],
+    {},
+    { strict: true },
+  );
+  assert.equal(ok.length, 500);
+});
+
 // Real git: no fake runner for the git steps. Only the network calls are stubbed.
 
 function git(cwd: string, ...args: string[]): string {
@@ -904,6 +1043,7 @@ async function realOpts(dir: string, run: Runner, patch: string) {
     token: TOKEN,
     copyPaths: PATHS,
     patchFile,
+    cwd: dir,
     env: { PATH: process.env['PATH'], HOME: dir },
     run,
   };
@@ -924,6 +1064,60 @@ test('real git: a valid patch is applied, committed on the branch and pushed', a
     pushes.map((p) => p[0]),
     ['git', 'gh'],
   );
+});
+
+const NO_NL = '\\ No newline at end of file';
+
+function commitAll(dir: string, message: string) {
+  git(dir, 'add', '-A');
+  git(
+    dir,
+    ...['-c', 'user.name=t', '-c', 'user.email=t@example.com'],
+    ...['commit', '-q', '-m', message],
+  );
+}
+
+test('real git: a file without a trailing newline imports', async () => {
+  const { dir, pushes, run } = await realRepo();
+  await writeFile(join(dir, 'copy/a.ts'), 'old');
+  commitAll(dir, 'nonl');
+  const patch = PATCH.replace(
+    '-old\n+new\n',
+    `-old\n${NO_NL}\n+new\n${NO_NL}\n`,
+  );
+  const res = await runPublishStep(await realOpts(dir, run, patch));
+  assert.deepEqual(res, { changed: true });
+  assert.equal(await readFile(join(dir, 'copy/a.ts'), 'utf8'), 'new');
+  assert.equal(pushes.length, 2);
+  // A file that gains its newline: the marker only after the removed line.
+  const second = await realRepo();
+  await writeFile(join(second.dir, 'copy/a.ts'), 'old');
+  commitAll(second.dir, 'nonl');
+  const patch2 = PATCH.replace('-old\n', `-old\n${NO_NL}\n`);
+  await runPublishStep(await realOpts(second.dir, second.run, patch2));
+  assert.equal(await readFile(join(second.dir, 'copy/a.ts'), 'utf8'), 'new\n');
+});
+
+test('real git: a tracked symlink or executable at an allowed path is refused before apply', async () => {
+  for (const kind of ['symlink', 'exec']) {
+    const { dir, pushes, run } = await realRepo();
+    await rm(join(dir, 'copy/a.ts'));
+    if (kind === 'symlink') {
+      await writeFile(join(dir, 'target.txt'), 'old\n');
+      await symlink('../target.txt', join(dir, 'copy/a.ts'));
+    } else {
+      await writeFile(join(dir, 'copy/a.ts'), 'old\n', { mode: 0o755 });
+    }
+    commitAll(dir, kind);
+    await assert.rejects(runPublishStep(await realOpts(dir, run, PATCH)), {
+      message: 'patch targets a non-regular path',
+    });
+    assert.equal(git(dir, 'status', '--porcelain').trim(), '');
+    assert.equal(pushes.length, 0);
+    if (kind === 'symlink') {
+      assert.equal(await readFile(join(dir, 'target.txt'), 'utf8'), 'old\n');
+    }
+  }
 });
 
 test('real git: a second file block aimed at a workflow is refused and nothing is written', async () => {
