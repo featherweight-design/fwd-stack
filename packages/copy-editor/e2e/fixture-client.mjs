@@ -35,6 +35,12 @@ const strings = {
   timeout: 'Still waiting. Check the repository.',
   missing: 'Missing',
   extra: 'Unknown',
+  discardAsk: 'Discard changes?',
+  keepEditing: 'Keep editing',
+  discard: 'Discard',
+  clearAsk: 'Clear every edit?',
+  loadFailed: 'The editor did not load',
+  retry: 'Retry',
 };
 
 const App = () =>

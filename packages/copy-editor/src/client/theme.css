@@ -4,6 +4,7 @@
  *   --copy-editor-bg      surfaces (bar, sheets)
  *   --copy-editor-fg      text
  *   --copy-editor-accent  outlines, primary button
+ *   --copy-editor-accent-fg  text on the accent colour (default white)
  *   --copy-editor-border  borders
  *   --copy-editor-radius  corner radius
  *   --copy-editor-z       base z-index; the UI uses this value up to +4
@@ -15,6 +16,7 @@
   --ce-bg: var(--copy-editor-bg, #ffffff);
   --ce-fg: var(--copy-editor-fg, #1b1d21);
   --ce-accent: var(--copy-editor-accent, #2457c5);
+  --ce-accent-fg: var(--copy-editor-accent-fg, #ffffff);
   --ce-border: var(--copy-editor-border, #b9c0cc);
   --ce-radius: var(--copy-editor-radius, 10px);
   --ce-z: var(--copy-editor-z, 9000);
@@ -84,7 +86,7 @@
 }
 .ce-door {
   right: 16px;
-  bottom: 16px;
+  bottom: calc(16px + env(safe-area-inset-bottom, 0px));
   display: flex;
   align-items: center;
   gap: 8px;
@@ -101,7 +103,7 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 4px 12px;
-  padding: 4px 12px;
+  padding: 4px 12px calc(4px + env(safe-area-inset-bottom, 0px));
   min-height: 52px;
 }
 .ce-bar__hint {
@@ -117,7 +119,7 @@
   padding: 0 6px;
   border-radius: 999px;
   background: var(--ce-accent);
-  color: #fff;
+  color: var(--ce-accent-fg);
   font-size: 12px;
   text-align: center;
 }
@@ -134,10 +136,10 @@
 .ce-btn--primary {
   border-color: var(--ce-accent);
   background: var(--ce-accent);
-  color: #fff;
+  color: var(--ce-accent-fg);
 }
 .ce-root .ce-btn--primary {
-  color: #fff;
+  color: var(--ce-accent-fg);
 }
 .ce-btn--text {
   border-color: transparent;
@@ -171,7 +173,8 @@
   z-index: calc(var(--ce-z) + 3);
   max-height: 85dvh;
   overflow-y: auto;
-  padding: 16px;
+  overscroll-behavior: contain;
+  padding: 16px 16px calc(16px + env(safe-area-inset-bottom, 0px));
   border: 1px solid var(--ce-border);
   border-radius: 18px 18px 0 0;
   background: var(--ce-bg);
@@ -246,6 +249,7 @@
   margin-right: auto;
 }
 .ce-list {
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -276,7 +280,7 @@
   position: fixed;
   left: 8px;
   right: 8px;
-  bottom: 60px;
+  bottom: calc(60px + env(safe-area-inset-bottom, 0px));
   z-index: calc(var(--ce-z) + 1);
   display: flex;
   align-items: center;
@@ -358,4 +362,17 @@
     bottom: 88px;
     width: 360px;
   }
+}
+
+/* Visually hidden, still read by assistive tech. */
+.ce-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
 }

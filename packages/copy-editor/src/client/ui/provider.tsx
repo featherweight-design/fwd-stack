@@ -3,7 +3,9 @@ import {
   Suspense,
   useEffect,
   useMemo,
+  useCallback,
   useReducer,
+  useState,
   useRef,
   type ReactNode,
 } from 'react';
@@ -11,6 +13,7 @@ import { createApiClient, type ApiOptions } from '../api.ts';
 import { useEditStore, useRows, useSubmit } from '../hooks.ts';
 import { createEditStore } from '../store.ts';
 import type { CopyEditorStrings } from '../strings.ts';
+import { OverlayBoundary } from './boundary.ts';
 import { controlName, initialUi, uiReducer } from './logic.ts';
 
 // The overlay is its own chunk: a host that never mounts the provider, or whose rows answer 404,
@@ -50,6 +53,12 @@ export function CopyEditorProvider(props: CopyEditorProviderProps) {
   useEditStore(store); // re-render when the pending edits change
   const submit = useSubmit(client, store, rows);
   const [ui, dispatch] = useReducer(uiReducer, initialUi);
+  // A chunk that failed to load or an overlay that threw: the page goes on without the editor.
+  const [failed, setFailed] = useState(false);
+  const onOverlayError = useCallback(() => {
+    setFailed(true);
+    dispatch({ type: 'stop' });
+  }, []);
 
   const ready = rows.status === 'ready' ? rows.rows : null;
   useEffect(() => {
@@ -70,7 +79,7 @@ export function CopyEditorProvider(props: CopyEditorProviderProps) {
     <>
       {props.children}
       <div className="ce-root" data-copy-editor-exempt="">
-        {!ui.on && (
+        {!ui.on && !failed && (
           <button
             ref={door}
             type="button"
@@ -80,30 +89,39 @@ export function CopyEditorProvider(props: CopyEditorProviderProps) {
           >
             {controlName(strings, 'door')}
             {edits.length > 0 && (
-              <span
-                className="ce-badge"
-                aria-label={controlName(strings, 'tray', {
-                  n: String(edits.length),
-                })}
-              >
-                {edits.length}
-              </span>
+              <span className="ce-badge">{edits.length}</span>
             )}
           </button>
         )}
-        {ui.loaded && (
-          <Suspense fallback={null}>
-            <Overlay
-              strings={strings}
-              client={client}
-              store={store}
-              rows={ready}
-              edits={edits}
-              ui={ui}
-              dispatch={dispatch}
-              submit={submit}
-            />
-          </Suspense>
+        {failed && (
+          <div className="ce-notice" role="alert">
+            <div>{strings.loadFailed}</div>
+            <button
+              type="button"
+              className="ce-btn"
+              // A browser caches a failed module import for the life of the page, so a retry in place
+              // cannot work. A reload can; pending edits live in storage and survive it.
+              onClick={() => window.location.reload()}
+            >
+              {controlName(strings, 'retry')}
+            </button>
+          </div>
+        )}
+        {ui.loaded && !failed && (
+          <OverlayBoundary onError={onOverlayError} fallback={null}>
+            <Suspense fallback={null}>
+              <Overlay
+                strings={strings}
+                client={client}
+                store={store}
+                rows={ready}
+                edits={edits}
+                ui={ui}
+                dispatch={dispatch}
+                submit={submit}
+              />
+            </Suspense>
+          </OverlayBoundary>
         )}
       </div>
     </>

@@ -10,12 +10,19 @@ export type InertNode = {
   removeAttribute(name: string): void;
 };
 
-const containsExempt = (el: InertNode): boolean => {
-  if (el.hasAttribute(EXEMPT_ATTR)) return true;
-  for (let i = 0; i < el.children.length; i++) {
-    if (containsExempt(el.children[i]!)) return true;
+/** Whether the subtree holds an exempt node. `memo` makes one pass visit each element once. */
+const containsExempt = (
+  el: InertNode,
+  memo: Map<InertNode, boolean>,
+): boolean => {
+  const known = memo.get(el);
+  if (known !== undefined) return known;
+  let found = el.hasAttribute(EXEMPT_ATTR);
+  for (let i = 0; !found && i < el.children.length; i++) {
+    found = containsExempt(el.children[i]!, memo);
   }
-  return false;
+  memo.set(el, found);
+  return found;
 };
 
 export type InertGuard = {
@@ -34,12 +41,12 @@ export type InertGuard = {
  */
 export function createInertGuard(root: InertNode): InertGuard {
   const marked = new Set<InertNode>();
-  const walk = (el: InertNode): void => {
+  const walk = (el: InertNode, memo: Map<InertNode, boolean>): void => {
     if (el.tagName === 'SCRIPT' || el.tagName === 'STYLE') return;
     if (el.hasAttribute(EXEMPT_ATTR) || marked.has(el)) return;
     if (el.hasAttribute('inert')) return;
-    if (containsExempt(el)) {
-      for (let i = 0; i < el.children.length; i++) walk(el.children[i]!);
+    if (containsExempt(el, memo)) {
+      for (let i = 0; i < el.children.length; i++) walk(el.children[i]!, memo);
       return;
     }
     el.setAttribute('inert', '');
@@ -48,7 +55,10 @@ export function createInertGuard(root: InertNode): InertGuard {
   return {
     apply() {
       for (const el of marked) if (!el.isConnected) marked.delete(el);
-      for (let i = 0; i < root.children.length; i++) walk(root.children[i]!);
+      const memo = new Map<InertNode, boolean>();
+      for (let i = 0; i < root.children.length; i++) {
+        walk(root.children[i]!, memo);
+      }
     },
     release() {
       for (const el of marked) el.removeAttribute('inert');

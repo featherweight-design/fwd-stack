@@ -19,6 +19,7 @@ import {
   type UiState,
 } from '../src/client/ui/logic.ts';
 import { createInertGuard, type InertNode } from '../src/client/ui/inert.ts';
+import { OverlayBoundary } from '../src/client/ui/boundary.ts';
 import { EXEMPT_ATTR } from '../src/client/dom.ts';
 
 // Invented strings; the type makes this fail to compile when a key is added without a value.
@@ -51,6 +52,12 @@ const strings: CopyEditorStrings = {
   timeout: 'Timed out',
   missing: 'Missing',
   extra: 'Unknown',
+  discardAsk: 'Discard?',
+  keepEditing: 'Keep',
+  discard: 'Discard',
+  clearAsk: 'Clear all?',
+  loadFailed: 'Could not load',
+  retry: 'Retry',
 };
 
 const row = (fills: string[]): CopyString => ({
@@ -68,7 +75,7 @@ test('every string key has a value and keys are unique', () => {
   assert.deepEqual(Object.keys(strings).sort(), [...STRING_KEYS].sort());
 });
 
-test('every visible string comes from props', () => {
+test('static check: ui source has no literal JSX text or accessible names', () => {
   const dir = new URL('../src/client/ui/', import.meta.url);
   for (const f of readdirSync(dir).filter((n) => n.endsWith('.tsx'))) {
     const src = readFileSync(new URL(f, dir), 'utf8');
@@ -138,13 +145,26 @@ test('errorMessage maps each error kind to a string and fills tokens', () => {
   assert.equal(errorMessage({ kind: 'network', status: 0 }, strings), 'Failed');
 });
 
-test('safeUrl allows https only', () => {
-  assert.equal(
-    safeUrl('https://example.test/pr/1'),
-    'https://example.test/pr/1',
-  );
-  assert.equal(safeUrl('javascript:alert(1)'), null);
-  assert.equal(safeUrl('http://example.test'), null);
+test('safeUrl allows only a GitHub pull request link over https', () => {
+  const pr = 'https://github.com/acme/site/pull/12';
+  assert.equal(safeUrl(pr), pr);
+  assert.equal(safeUrl(`${pr}/`), `${pr}/`);
+  for (const bad of [
+    'javascript:alert(1)',
+    'http://github.com/acme/site/pull/12',
+    'https://example.test/acme/site/pull/12',
+    'https://github.com@evil.test/acme/site/pull/12',
+    'https://user:pw@github.com/acme/site/pull/12',
+    'https://github.com:8443/acme/site/pull/12',
+    'https://github.com.evil.test/acme/site/pull/12',
+    'https://evil.test/github.com/acme/site/pull/12',
+    'https://github.com/acme/site/issues/12',
+    'https://github.com/acme/site/pull/x',
+    'https://github.com/acme/site/pull/12/files/../../../x',
+    'not a url',
+  ]) {
+    assert.equal(safeUrl(bad), null, bad);
+  }
   assert.equal(safeUrl(undefined), null);
 });
 
@@ -261,4 +281,44 @@ test('the inert guard walks into branches holding exempt nodes and leaves host i
   assert.equal(late.attrs.has('inert'), false);
   assert.equal(sibling.attrs.has('inert'), false);
   assert.equal(hostInert.attrs.has('inert'), true, 'the host mark survives');
+});
+
+test('a dirty draft is never dropped silently: the request asks, a second one keeps', () => {
+  let s: UiState = uiReducer(initialUi, { type: 'start' });
+  s = uiReducer(s, { type: 'open', key: 'k', id: null });
+  // Clean: a request closes.
+  assert.equal(uiReducer(s, { type: 'requestClose' }).editing, null);
+  s = uiReducer(s, { type: 'dirty', dirty: true });
+  assert.equal(uiReducer(s, { type: 'dirty', dirty: true }), s);
+  const asked = uiReducer(s, { type: 'requestClose' });
+  assert.equal(asked.editing?.confirm, true);
+  // Esc while asked keeps editing; the scrim and Cancel go the same way.
+  assert.equal(uiReducer(asked, { type: 'escape' }).editing?.confirm, false);
+  assert.equal(uiReducer(asked, { type: 'keep' }).editing?.confirm, false);
+  // Esc on a dirty editor asks first; nothing closes it but Discard.
+  assert.equal(uiReducer(s, { type: 'escape' }).editing?.confirm, true);
+  assert.equal(uiReducer(asked, { type: 'closeEditor' }).editing, null);
+  // Opening another row starts clean.
+  assert.equal(
+    uiReducer(asked, { type: 'open', key: 'z', id: null }).editing?.dirty,
+    false,
+  );
+});
+
+test('a throwing overlay lands in the boundary and the fallback renders', () => {
+  const failed = OverlayBoundary.getDerivedStateFromError();
+  assert.deepEqual(failed, { failed: true });
+  const props = {
+    fallback: 'fallback',
+    onError: () => undefined,
+    children: 'overlay',
+  };
+  const b = new OverlayBoundary(props);
+  assert.equal(b.render(), 'overlay');
+  b.state = failed;
+  assert.equal(b.render(), 'fallback');
+  const seen: unknown[] = [];
+  const c = new OverlayBoundary({ ...props, onError: (e) => seen.push(e) });
+  c.componentDidCatch(new Error('boom'));
+  assert.equal(seen.length, 1);
 });

@@ -59,6 +59,8 @@ function rectOf(n: ScannedNode): DOMRect {
 export default function Overlay(props: OverlayProps) {
   const { strings, store, rows, edits, ui, dispatch, submit } = props;
   const [placed, setPlaced] = useState<Placed[]>([]);
+  // Announced to assistive tech on keyboard and tap targeting only, never on mouse hover.
+  const [said, setSaid] = useState('');
   const entries = useRef<ScannedNode[]>([]);
   const placedRef = useRef<Placed[]>([]);
   const uiRef = useRef(ui);
@@ -114,13 +116,21 @@ export default function Overlay(props: OverlayProps) {
       measure();
     };
     rescan();
+    // Changes inside the kit's own UI never rescan. A burst of page changes rescans once, after it
+    // goes quiet or after a second at most, so a busy page cannot starve it.
+    let first = 0;
+    const flush = () => {
+      window.clearTimeout(timer);
+      first = 0;
+      guard.apply();
+      rescan();
+    };
     const watch = new MutationObserver((records) => {
       if (records.every((r) => inExempt(r.target))) return;
       window.clearTimeout(timer);
-      timer = window.setTimeout(() => {
-        guard.apply();
-        rescan();
-      }, 150);
+      const now = Date.now();
+      if (first === 0) first = now;
+      timer = window.setTimeout(flush, now - first >= 1000 ? 0 : 150);
     });
     watch.observe(document.body, {
       childList: true,
@@ -132,7 +142,10 @@ export default function Overlay(props: OverlayProps) {
       if (e && inExempt(e.target)) return;
       if (!frame.current) frame.current = requestAnimationFrame(measure);
     };
-    window.addEventListener('scroll', schedule, true);
+    window.addEventListener('scroll', schedule, {
+      capture: true,
+      passive: true,
+    });
     window.addEventListener('resize', schedule);
     return () => {
       watch.disconnect();
@@ -145,6 +158,7 @@ export default function Overlay(props: OverlayProps) {
       entries.current = [];
       placedRef.current = [];
       setPlaced([]);
+      setSaid('');
     };
   }, [ui.on, rows, measure]);
 
@@ -169,7 +183,10 @@ export default function Overlay(props: OverlayProps) {
       if (!touch || uiRef.current.target === hit.id) {
         dispatch({ type: 'target', id: hit.id, touch });
         dispatch({ type: 'open', key: hit.row.key, id: hit.id });
-      } else dispatch({ type: 'target', id: hit.id, touch });
+      } else {
+        dispatch({ type: 'target', id: hit.id, touch });
+        setSaid(hit.row.key);
+      }
     };
     const onMove = (e: PointerEvent) => {
       onPointer(e);
@@ -191,6 +208,7 @@ export default function Overlay(props: OverlayProps) {
           s.target,
           e.key === 'ArrowDown' ? 1 : -1,
         );
+        setSaid(placedRef.current.find((p) => p.id === id)?.row.key ?? '');
         return dispatch({ type: 'target', id, touch: false });
       }
       const interactive =
@@ -230,8 +248,13 @@ export default function Overlay(props: OverlayProps) {
     ui.editing && ui.editing.id !== null
       ? placed.find((p) => p.id === ui.editing?.id)?.box
       : undefined;
+  const onDirty = useCallback(
+    (dirty: boolean) => dispatch({ type: 'dirty', dirty }),
+    [dispatch],
+  );
   const err = submit.state.phase === 'error' ? submit.state.error : null;
   const count = String(edits.length);
+  const persistence = store.persistence();
 
   return (
     <>
@@ -286,8 +309,15 @@ export default function Overlay(props: OverlayProps) {
             data-copy-editor-bar=""
           >
             <span className="ce-title">{strings.editing}</span>
-            <span className="ce-bar__hint" role="status">
-              {target ? target.row.key : strings.hint}
+            <span className="ce-bar__hint">
+              {persistence !== 'saved'
+                ? strings.unsaved
+                : target
+                  ? target.row.key
+                  : strings.hint}
+            </span>
+            <span className="ce-sr" role="status" aria-live="polite">
+              {said}
             </span>
             <button
               type="button"
@@ -315,7 +345,8 @@ export default function Overlay(props: OverlayProps) {
           edits={edits}
           rows={rows}
           state={submit.state}
-          onSubmit={(allow) => void submit.submit(allow)}
+          persistence={persistence}
+          onSubmit={(allow) => void submit.submit(allow).catch(() => false)}
           onEdit={(key) => dispatch({ type: 'open', key, id: null })}
           onRemove={(key) => store.remove(key)}
           onClear={() => store.clear()}
@@ -330,6 +361,11 @@ export default function Overlay(props: OverlayProps) {
           row={editingRow}
           pending={store.get()[editingRow.key]}
           box={editingBox}
+          confirm={ui.editing?.confirm ?? false}
+          persistence={persistence}
+          onDirty={onDirty}
+          onRequestClose={() => dispatch({ type: 'requestClose' })}
+          onKeep={() => dispatch({ type: 'keep' })}
           reasons={
             err?.kind === 'rejected' && err.key === editingRow.key
               ? (err.reasons ?? [])

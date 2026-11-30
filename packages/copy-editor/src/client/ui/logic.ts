@@ -38,7 +38,10 @@ export type ControlId =
   | 'sendAnyway'
   | 'draft'
   | 'edit'
-  | 'bar';
+  | 'bar'
+  | 'keepEditing'
+  | 'discard'
+  | 'retry';
 
 /** Which string names each control for assistive tech. Every control in the UI is in this map. */
 export const CONTROL_NAMES: Record<ControlId, CopyEditorStringKey> = {
@@ -55,6 +58,9 @@ export const CONTROL_NAMES: Record<ControlId, CopyEditorStringKey> = {
   draft: 'draft',
   edit: 'edit',
   bar: 'editing',
+  keepEditing: 'keepEditing',
+  discard: 'discard',
+  retry: 'retry',
 };
 
 export function controlName(
@@ -88,11 +94,24 @@ export function errorMessage(
   }
 }
 
-/** Only an https link is rendered as a link, whatever the server sent. */
+/**
+ * Only a GitHub pull request link is rendered as a link, whatever the server sent: https, host
+ * exactly `github.com`, no credentials or port, and a path of `/owner/repo/pull/<number>`.
+ */
 export function safeUrl(url: string | undefined): string | null {
   if (!url) return null;
   try {
-    return new URL(url).protocol === 'https:' ? url : null;
+    const u = new URL(url);
+    if (
+      u.protocol !== 'https:' ||
+      u.hostname !== 'github.com' ||
+      u.username !== '' ||
+      u.password !== '' ||
+      u.port !== ''
+    ) {
+      return null;
+    }
+    return /^\/[\w.-]+\/[\w.-]+\/pull\/\d+\/?$/.test(u.pathname) ? url : null;
   } catch {
     return null;
   }
@@ -137,7 +156,14 @@ export type UiState = {
   /** The overlay chunk is requested once, the first time the mode turns on. */
   loaded: boolean;
   target: number | null;
-  editing: { key: string; id: number | null } | null;
+  editing: {
+    key: string;
+    id: number | null;
+    /** The draft differs from what is queued, so closing needs a decision. */
+    dirty: boolean;
+    /** The discard prompt is showing. */
+    confirm: boolean;
+  } | null;
   tray: boolean;
   touch: boolean;
 };
@@ -148,6 +174,9 @@ export type UiAction =
   | { type: 'target'; id: number | null; touch: boolean }
   | { type: 'open'; key: string; id: number | null }
   | { type: 'closeEditor' }
+  | { type: 'dirty'; dirty: boolean }
+  | { type: 'requestClose' }
+  | { type: 'keep' }
   | { type: 'tray'; open: boolean }
   | { type: 'escape' };
 
@@ -172,14 +201,38 @@ export function uiReducer(state: UiState, action: UiAction): UiState {
         return state;
       return { ...state, target: action.id, touch: action.touch };
     case 'open':
-      return { ...state, editing: { key: action.key, id: action.id } };
+      return {
+        ...state,
+        editing: {
+          key: action.key,
+          id: action.id,
+          dirty: false,
+          confirm: false,
+        },
+      };
     case 'closeEditor':
+      return { ...state, editing: null };
+    case 'dirty':
+      if (!state.editing || state.editing.dirty === action.dirty) return state;
+      return { ...state, editing: { ...state.editing, dirty: action.dirty } };
+    case 'keep':
+      if (!state.editing?.confirm) return state;
+      return { ...state, editing: { ...state.editing, confirm: false } };
+    case 'requestClose':
+      if (!state.editing) return state;
+      // A dirty draft is never dropped silently: the first request asks, a second one keeps it.
+      if (state.editing.dirty) {
+        return {
+          ...state,
+          editing: { ...state.editing, confirm: !state.editing.confirm },
+        };
+      }
       return { ...state, editing: null };
     case 'tray':
       return { ...state, tray: action.open };
     case 'escape':
       if (!state.on) return state;
-      if (state.editing) return { ...state, editing: null };
+      if (state.editing) return uiReducer(state, { type: 'requestClose' });
       if (state.tray) return { ...state, tray: false };
       if (state.target !== null) return { ...state, target: null };
       return uiReducer(state, { type: 'stop' });

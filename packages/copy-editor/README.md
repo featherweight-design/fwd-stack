@@ -102,16 +102,54 @@ import '@fwd-stack/copy-editor/client/theme.css';
 
 - Props: `strings` (every visible string, no defaults), `basePath` (and optional `paths` to rename
   `rows`, `submit`, `status`), `storageKey`, `children`.
+- String keys added for confirms and load errors: `discardAsk`, `keepEditing`, `discard`, `clearAsk`,
+  `loadFailed`, `retry`.
 - String tokens: `{n}` in `trayTitle` and `rateLimited`, `{key}` in `stale`.
-- Rows `404` or loading or error: only `children` render. Nothing else mounts and the overlay chunk
-  is never fetched. The overlay is a lazy chunk loaded on first start.
-- While editing, the page is `inert` except nodes with `data-copy-editor-exempt`.
+- React is an optional peer dependency (`>=18`). The UI and the hooks need it; `core`, `walker` and
+  `server` do not.
+- Rows `404`, `500` or still loading: only `children` render. Nothing else mounts and the overlay
+  chunk is never fetched. The probe checks all three, plus an overlay chunk that throws, is
+  rejected or never answers: the page stays usable and the page is never left inert. A failed
+  overlay shows an alert with a Retry button that reloads the page (a browser caches a failed
+  module import for the life of the page); pending edits live in storage and survive the reload.
+  A hung chunk shows nothing, since there is nothing to report yet.
+- While editing, the page is `inert` except nodes with `data-copy-editor-exempt`. An open sheet
+  also makes the bar and everything outside it inert, and Tab stays inside the sheet.
 - Keyboard: Enter on the door starts, Alt+Arrow walks lines, Enter opens, Esc closes the editor, then
-  the tray, then the target, then the mode.
+  the tray, then the target, then the mode. Targeting is announced once in a polite live region.
 - Phone: first tap targets a line, second opens it. Editor and tray are bottom sheets.
-- Theme: `--copy-editor-bg`, `-fg`, `-accent`, `-border`, `-radius`, `-z`, `-muted`, `-danger`,
-  `-font`. Each has a fallback.
-- Probe (dev only, not run by CI): `e2e/probe.mjs` drives a fixture host at 390x844 and 1440x900.
-  It needs `esbuild`, `react`, `react-dom` and `playwright`, which the kit does not depend on. Set
-  `E2E_ESBUILD`, `E2E_REACT_MODULES` (a `node_modules` holding react and react-dom) and
-  `E2E_PLAYWRIGHT` to existing installs, then `node packages/copy-editor/e2e/probe.mjs`.
+- A dirty draft is never dropped silently. Cancel, a scrim click and Esc ask "discard changes?"
+  (Keep editing or Discard), the same on phone and desktop. If the row changes under a dirty draft
+  a stale notice shows and the draft is kept. Clear all in the tray asks first as well.
+- A failed save to browser storage (`unsaved` or `blocked`) warns at once in the bar, the tray and
+  the editor, not only at submit.
+- Sheets use `overscroll-behavior: contain`. There is no scroll lock on the page behind them.
+- Safe areas: the bar, the door and the sheets pad for `env(safe-area-inset-bottom)`. The host page
+  needs `viewport-fit=cover` in its viewport meta for the inset to be non-zero.
+- Theme: `--copy-editor-bg`, `-fg`, `-accent`, `-accent-fg` (text on the accent colour, default
+  `#ffffff`), `-border`, `-radius`, `-z`, `-muted`, `-danger`, `-font`. Each has a fallback.
+- The pull request link in the notice is shown only for `https://github.com/<owner>/<repo>/pull/<n>`.
+
+### Phone and desktop parity
+
+Every capability exists on both. The keyboard walk is a shortcut for a mouse or a keyboard; a phone
+has no keyboard, so it reaches the same result with taps and on-screen controls.
+
+| Capability      | Phone (touch)                                         | Desktop (mouse and keyboard)      |
+| --------------- | ----------------------------------------------------- | --------------------------------- |
+| Target a line   | First tap on the text                                 | Hover, or Alt+Arrow walks lines   |
+| Open the editor | Second tap on the same line                           | Click, or Enter on the target     |
+| Edit text       | Text field in a bottom sheet                          | Text field in a centred sheet     |
+| Save or remove  | Save, or Remove when reverted to the original         | Same buttons                      |
+| Discard confirm | Keep editing or Discard buttons                       | Same buttons; Esc toggles the ask |
+| Pending tray    | Tray button in the bar; Edit, Remove, Clear all       | Same                              |
+| Submit          | Open pull request in the tray                         | Same                              |
+| Leave           | Done button; Close buttons                            | Done, or Esc down the ladder      |
+| Keyboard walk   | Not applicable; tap targeting and tap to open instead | Alt+Arrow, Enter, Esc             |
+
+- Probe (dev only): `e2e/probe.mjs` drives a fixture host at 390x844 (touch) and 1440x900 (mouse).
+  CI does not run it: the workflows run only the `node:test` suites, so run the probe by hand before
+  changing the UI. It fails on any page error or console error or warning. It needs `esbuild`,
+  `react`, `react-dom` and `playwright`, which the kit does not depend on. Set `E2E_ESBUILD`,
+  `E2E_REACT_MODULES` (a `node_modules` holding react and react-dom) and `E2E_PLAYWRIGHT` to
+  existing installs, then `node packages/copy-editor/e2e/probe.mjs`.

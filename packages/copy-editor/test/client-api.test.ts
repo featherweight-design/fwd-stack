@@ -398,3 +398,16 @@ test('poll ends in timeout after maxPolls', async () => {
   assert.equal(queue.length, 4);
   assert.deepEqual(queue.at(-1), { phase: 'timeout' });
 });
+
+test('a client that throws leaves an error state, not a stuck submit', async () => {
+  const bad = {
+    ...client(stub(() => new Response())),
+    submit: () => Promise.reject(new Error('boom')),
+  } as unknown as ReturnType<typeof client>;
+  const sub = createSubmission(bad, seeded());
+  assert.equal(await sub.submit(GO), false);
+  const state = sub.getState();
+  assert.equal(state.phase, 'error');
+  // A second try is allowed again.
+  assert.equal(await sub.submit(GO), false);
+});

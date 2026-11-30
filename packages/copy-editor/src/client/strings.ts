@@ -28,6 +28,12 @@ export const STRING_KEYS = [
   'timeout',
   'missing',
   'extra',
+  'discardAsk',
+  'keepEditing',
+  'discard',
+  'clearAsk',
+  'loadFailed',
+  'retry',
 ] as const;
 
 export type CopyEditorStringKey = (typeof STRING_KEYS)[number];

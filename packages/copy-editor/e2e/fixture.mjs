@@ -95,8 +95,11 @@ export async function buildFixture() {
   return { outputFiles: built.outputFiles, overlayChunk };
 }
 
-/** `closed: true` answers the rows route with 404, as a gate that is shut does. */
-export async function startFixture({ bundle, closed = false } = {}) {
+/**
+ * `rows` picks what the rows route does: `ok`, `404` (a gate that is shut), `500` (a broken
+ * server) or `hang` (never answers).
+ */
+export async function startFixture({ bundle, rows = 'ok' } = {}) {
   const built = bundle ?? (await buildFixture());
   const files = new Map(
     built.outputFiles.map((f) => [`/${path.basename(f.path)}`, f]),
@@ -120,9 +123,10 @@ export async function startFixture({ bundle, closed = false } = {}) {
       return send(
         200,
         'text/html',
-        `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/fixture-client.css"><style>body{margin:0;font-family:system-ui}main{padding:16px}</style></head><body><div id="root"></div><script type="module" src="/fixture-client.js"></script></body></html>`,
+        `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><link rel="stylesheet" href="/fixture-client.css"><style>body{margin:0;font-family:system-ui}main{padding:16px}</style></head><body><div id="root"></div><script type="module" src="/fixture-client.js"></script></body></html>`,
       );
     }
+    if (url.pathname === '/favicon.ico') return send(204, 'image/x-icon', '');
     const file = files.get(url.pathname);
     if (file) {
       if (file.path.endsWith('.js')) state.chunkRequests.push(url.pathname);
@@ -133,15 +137,20 @@ export async function startFixture({ bundle, closed = false } = {}) {
       );
     }
     if (url.pathname === '/api/copy-editor/rows') {
-      return closed
-        ? send(404, 'text/plain', '')
-        : send(200, 'application/json', JSON.stringify({ rows: ROWS }));
+      if (rows === 'hang') return;
+      if (rows === '404') return send(404, 'text/plain', '');
+      if (rows === '500') return send(500, 'text/plain', '');
+      return send(200, 'application/json', JSON.stringify({ rows: ROWS }));
     }
     if (url.pathname === '/api/copy-editor/submit' && req.method === 'POST') {
       let body = '';
       req.on('data', (c) => (body += c));
       req.on('end', () => {
-        state.submitted.push(JSON.parse(body));
+        try {
+          state.submitted.push(JSON.parse(body));
+        } catch {
+          return send(400, 'text/plain', '');
+        }
         send(
           202,
           'application/json',
@@ -159,7 +168,7 @@ export async function startFixture({ bundle, closed = false } = {}) {
         JSON.stringify(
           state.statusCalls < 2
             ? { state: 'running' }
-            : { state: 'pr', prUrl: 'https://example.test/pull/1' },
+            : { state: 'pr', prUrl: 'https://github.com/example/site/pull/1' },
         ),
       );
     }
@@ -170,6 +179,9 @@ export async function startFixture({ bundle, closed = false } = {}) {
   return {
     base: `http://127.0.0.1:${port}`,
     state,
-    close: () => server.close(),
+    close: () => {
+      server.close();
+      server.closeAllConnections();
+    },
   };
 }

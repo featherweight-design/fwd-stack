@@ -53,6 +53,8 @@ export function Sheet(props: {
   className?: string;
   /** Desktop popover anchor: the line on the page. Ignored by the phone layout. */
   anchor?: Box | undefined;
+  /** Names the element that describes the dialog, by id. */
+  describedBy?: string;
   /** Another sheet is on top: nothing in this one takes focus or clicks. */
   inert?: boolean;
   children: ReactNode;
@@ -83,6 +85,27 @@ export function Sheet(props: {
       else el?.removeAttribute('inert');
     }
   }, [inert]);
+  // While a sheet is open, the rest of the kit's chrome (bar, notice) is inert too, so focus has
+  // nowhere to go but the sheets. Only what this sheet marked is lifted on close.
+  useLayoutEffect(() => {
+    const dialog = ref.current;
+    const rootEl = dialog?.parentElement;
+    if (!rootEl) return;
+    const mine: Element[] = [];
+    for (const el of rootEl.children) {
+      if (
+        el.classList.contains('ce-sheet') ||
+        el.classList.contains('ce-scrim')
+      )
+        continue;
+      if (el.hasAttribute('inert')) continue;
+      el.setAttribute('inert', '');
+      mine.push(el);
+    }
+    return () => {
+      for (const el of mine) el.removeAttribute('inert');
+    };
+  }, []);
   useEffect(() => {
     const opener = document.activeElement;
     const first = ref.current?.querySelector<HTMLElement>('[data-autofocus]');
@@ -106,7 +129,12 @@ export function Sheet(props: {
     const first = items[0];
     const last = items[items.length - 1];
     if (!first || !last) return;
-    if (e.shiftKey && document.activeElement === first) {
+    // Shift+Tab from the dialog itself (where focus lands when nothing else takes it) wraps too.
+    if (
+      e.shiftKey &&
+      (document.activeElement === first ||
+        document.activeElement === ref.current)
+    ) {
       e.preventDefault();
       last.focus();
     } else if (!e.shiftKey && document.activeElement === last) {
@@ -127,6 +155,7 @@ export function Sheet(props: {
         role="dialog"
         aria-modal="true"
         aria-label={props.label}
+        aria-describedby={props.describedBy}
         tabIndex={-1}
         className={`ce-sheet${anchor ? ' ce-sheet--anchored' : ''} ${props.className ?? ''}`}
         style={pos}
