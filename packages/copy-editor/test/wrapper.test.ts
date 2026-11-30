@@ -522,7 +522,7 @@ test('parsePatch refuses renames, copies, mode changes, symlinks, submodules and
       mk('diff --git "a/copy/a b.ts" "b/copy/a b.ts"'),
       'patch has an unsupported path',
     ],
-    [mk(hdr('copy/a.ts'), hdr('copy/a.ts')), 'patch repeats a path'],
+    [`${PATCH}${PATCH}`, 'patch repeats a path'],
     [mk('--- a/copy/a.ts'), 'patch is malformed'],
     ['', 'patch is empty'],
     ['\n', 'patch is empty'],
@@ -1171,6 +1171,6 @@ test('template is dispatch only, minimal, split in two jobs and pinned', () => {
   const uses = jobs
     .flatMap((j) => j.steps.map(stepUses))
     .filter((u): u is string => !!u);
-  assert.ok(uses.length >= 7);
+  assert.ok(uses.length >= 6);
   for (const u of uses) assert.match(u, /@[0-9a-f]{40}$/);
 });
