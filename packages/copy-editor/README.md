@@ -1,7 +1,7 @@
 # @fwd-stack/copy-editor
 
-Staging-only on-page copy editor. This release holds the core logic and an optional copy walker.
-No UI and no server handlers yet.
+Staging-only on-page copy editor. Core logic, an optional copy walker, server handlers and the
+client engine. No editor UI yet.
 
 Shipped as TypeScript source. Entries:
 
@@ -36,3 +36,23 @@ Attempt limit: every editor gets 10 submit attempts of any outcome per 60s (in m
 Success limit: the default is one submit per editor per 60s, in memory per process; the slot is held before dispatch and released if the dispatch fails. A custom `hooks.rateLimit` cannot be released, so it is called only after the size, parse and row checks pass, just before dispatch, and it counts every attempt that reaches dispatch. A throwing or hanging limiter (5s timeout) fails closed with 503. A throwing `validate` is a 500 reported by tag.
 
 Status: answers are reused per branch for 5s so polling does not burn the token's API quota. `status` returns `{ state, prUrl? }` where `state` is `none`, `running`, `pr`, `failed` or `error`. `error` means GitHub answered with a non-OK status or the call failed; the HTTP status number goes to `hooks.report`, never the body. The run lookup reads the latest 100 runs and matches `display_title` split on whitespace for a token equal to the branch, so the workflow must set `run-name: copy-edit ${{ inputs.branch }}` (or any title that has the branch as its own word).
+
+## Client engine
+
+`@fwd-stack/copy-editor/client` is the engine the editor UI builds on. React is an optional peer
+(`>=18`), used only by the hooks. It imports neither the walker, the server entry, `node:fs` nor
+`typescript`.
+
+- `createMatcher`, `matchText`, `matchWithValues`: find the row for a DOM string. Exact text wins,
+  then `{name}` fills. Two candidates means no match.
+- `fillTemplate`: put values back into a template.
+- `scanDom(root, rows)`: text nodes and the `placeholder`, `title`, `alt` and `aria-label`
+  attributes that match a row. Script, style and template are skipped.
+- `data-copy-editor-exempt`: put it on your own chrome. The scan skips the whole subtree.
+- `createEditStore(storageKey)`: pending edits in `localStorage`. Pass a versioned key of your own.
+  Falls back to memory when storage throws. `reconcile(rows)` drops edits whose row changed.
+- `createApiClient({ basePath })`: `rows()`, `submit(edits)`, `status(branch)` return
+  `{ ok, data }` or `{ ok: false, error }`. Error kinds: `unauthorized`, `not-found`, `stale`,
+  `too-large`, `rejected`, `rate-limited` (with `retryAfter`), `unavailable`, `network`.
+- Hooks: `useRows`, `useSubmit`, `useStatus`, `useEditStore`. `useRows` reports `hidden` on a 404.
+- `CopyEditorStrings`: every UI string, supplied by the host.

@@ -1,7 +1,7 @@
 {
   "name": "@fwd-stack/copy-editor",
   "version": "0.1.0",
-  "description": "Staging-only on-page copy editor: core logic and an optional copy walker.",
+  "description": "Staging-only on-page copy editor: core logic, server handlers, an optional copy walker and a client engine.",
   "license": "MIT",
   "type": "module",
   "files": [
@@ -11,22 +11,29 @@
   "exports": {
     "./core": "./src/core/index.ts",
     "./walker": "./src/walker/index.ts",
-    "./server": "./src/server/index.ts"
+    "./server": "./src/server/index.ts",
+    "./client": "./src/client/index.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit -p tsconfig.json"
   },
   "peerDependencies": {
-    "typescript": "^5.9.0"
+    "typescript": "^5.9.0",
+    "react": ">=18"
   },
   "peerDependenciesMeta": {
     "typescript": {
+      "optional": true
+    },
+    "react": {
       "optional": true
     }
   },
   "devDependencies": {
     "@fwd-stack/tsconfig": "workspace:*",
     "@types/node": "^24.0.0",
+    "@types/react": "^19.3.3",
+    "react": "^19.3.1",
     "typescript": "^5.9.0"
   }
 }

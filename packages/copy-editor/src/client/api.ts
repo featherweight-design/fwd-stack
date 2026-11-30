@@ -1,0 +1,169 @@
+import type { CopyString, SubmittedEdit } from '../core/types.ts';
+
+export type ApiErrorKind =
+  | 'bad-request'
+  | 'unauthorized'
+  | 'not-found'
+  | 'stale'
+  | 'too-large'
+  | 'rejected'
+  | 'rate-limited'
+  | 'unavailable'
+  | 'network'
+  | 'unexpected';
+export type ApiError = {
+  kind: ApiErrorKind;
+  status: number;
+  /** The row a 409 or 422 is about. */
+  key?: string;
+  /** House-rule messages from the host's `validate`, on a 422. */
+  reasons?: string[];
+  /** Seconds, on a 429. */
+  retryAfter?: number;
+};
+export type Result<T> = { ok: true; data: T } | { ok: false; error: ApiError };
+export type SiteStatus = {
+  state: 'none' | 'running' | 'pr' | 'failed' | 'error';
+  prUrl?: string;
+};
+export type ApiClient = {
+  rows(): Promise<Result<CopyString[]>>;
+  submit(edits: SubmittedEdit[]): Promise<Result<{ branch: string }>>;
+  status(branch: string): Promise<Result<SiteStatus>>;
+};
+export type ApiOptions = {
+  /** Where the host mounted the three handlers, such as `/api/copy-editor`. */
+  basePath: string;
+  paths?: { rows?: string; submit?: string; status?: string };
+  fetch?: typeof fetch;
+};
+
+const KINDS: Record<number, ApiErrorKind> = {
+  400: 'bad-request',
+  401: 'unauthorized',
+  403: 'unauthorized',
+  404: 'not-found',
+  409: 'stale',
+  413: 'too-large',
+  422: 'rejected',
+  429: 'rate-limited',
+};
+const STATES = ['none', 'running', 'pr', 'failed', 'error'];
+
+const fail = (error: ApiError): Result<never> => ({ ok: false, error });
+
+/** Only known fields are read from an error body, and they are capped. Nothing else is echoed. */
+async function toError(res: Response): Promise<ApiError> {
+  const status = res.status;
+  const kind = KINDS[status] ?? (status >= 500 ? 'unavailable' : 'unexpected');
+  const error: ApiError = { kind, status };
+  if (kind === 'rate-limited') {
+    const secs = Number.parseInt(res.headers.get('retry-after') ?? '', 10);
+    if (Number.isFinite(secs) && secs > 0) error.retryAfter = secs;
+  }
+  if (kind === 'stale' || kind === 'rejected') {
+    try {
+      const body = (await res.json()) as { key?: unknown; reasons?: unknown };
+      if (typeof body.key === 'string') error.key = body.key.slice(0, 200);
+      if (Array.isArray(body.reasons)) {
+        error.reasons = body.reasons
+          .filter((r): r is string => typeof r === 'string')
+          .slice(0, 10)
+          .map((r) => r.slice(0, 300));
+      }
+    } catch {
+      // Unreadable body: the kind and status are enough.
+    }
+  }
+  return error;
+}
+
+function isRow(r: unknown): r is CopyString {
+  const x = r as Partial<CopyString> | null;
+  return (
+    typeof x === 'object' &&
+    x !== null &&
+    typeof x.key === 'string' &&
+    typeof x.text === 'string' &&
+    Array.isArray(x.fills) &&
+    typeof x.readOnly === 'boolean'
+  );
+}
+
+function isHttpUrl(s: unknown): s is string {
+  if (typeof s !== 'string') return false;
+  try {
+    return /^https?:$/.test(new URL(s).protocol);
+  } catch {
+    return false;
+  }
+}
+
+export function createApiClient(opts: ApiOptions): ApiClient {
+  const base = opts.basePath.replace(/\/+$/, '');
+  const url = (leaf: string) => `${base}/${leaf}`;
+  const paths = {
+    rows: opts.paths?.rows ?? 'rows',
+    submit: opts.paths?.submit ?? 'submit',
+    status: opts.paths?.status ?? 'status',
+  };
+
+  async function call<T>(
+    path: string,
+    init: RequestInit,
+    parse: (body: unknown) => T | null,
+  ): Promise<Result<T>> {
+    let res: Response;
+    try {
+      res = await (opts.fetch ?? fetch)(path, {
+        credentials: 'same-origin',
+        ...init,
+      });
+    } catch {
+      return fail({ kind: 'network', status: 0 });
+    }
+    if (!res.ok) return fail(await toError(res));
+    try {
+      const data = parse(await res.json());
+      if (data !== null) return { ok: true, data };
+    } catch {
+      // fall through
+    }
+    return fail({ kind: 'unexpected', status: res.status });
+  }
+
+  return {
+    rows: () =>
+      call(url(paths.rows), { method: 'GET' }, (b) => {
+        const rows = (b as { rows?: unknown } | null)?.rows;
+        return Array.isArray(rows) ? rows.filter(isRow) : null;
+      }),
+    submit: (edits) =>
+      call(
+        url(paths.submit),
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ edits }),
+        },
+        (b) => {
+          const branch = (b as { branch?: unknown } | null)?.branch;
+          return typeof branch === 'string' && branch ? { branch } : null;
+        },
+      ),
+    status: (branch) =>
+      call(
+        `${url(paths.status)}?branch=${encodeURIComponent(branch)}`,
+        { method: 'GET' },
+        (b) => {
+          const x = b as { state?: unknown; prUrl?: unknown } | null;
+          if (typeof x?.state !== 'string' || !STATES.includes(x.state)) {
+            return null;
+          }
+          const out = { state: x.state } as SiteStatus;
+          if (isHttpUrl(x.prUrl)) out.prUrl = x.prUrl;
+          return out;
+        },
+      ),
+  };
+}

@@ -137,3 +137,20 @@ test('client and server entries never import the walker', () => {
     }
   }
 });
+
+test('client entry never imports the walker, the server, node built-ins or typescript', () => {
+  const dir = fileURLToPath(new URL('../src/client/', import.meta.url));
+  const files = readdirSync(dir, { recursive: true, encoding: 'utf8' }).filter(
+    (f) => /\.tsx?$/.test(f),
+  );
+  assert.ok(files.length > 0);
+  for (const f of files) {
+    for (const s of importSpecs(readFileSync(`${dir}${f}`, 'utf8'))) {
+      assert.doesNotMatch(
+        s,
+        /walker|server|^typescript$|^node:|^(fs|path|child_process)$/,
+        `client/${f} imports ${s}`,
+      );
+    }
+  }
+});

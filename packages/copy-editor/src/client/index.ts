@@ -1,0 +1,38 @@
+export type { CopyEditorStrings } from './strings.ts';
+export { EXEMPT_ATTR, isExempt, type NodeLike } from './dom.ts';
+export {
+  createMatcher,
+  matchText,
+  matchWithValues,
+  type Match,
+} from './match.ts';
+export { fillTemplate } from './fill.ts';
+export { scanDom, DEFAULT_ATTRS, type ScannedNode } from './scan.ts';
+export {
+  createEditStore,
+  reconcileEdits,
+  type EditStore,
+  type StorageLike,
+} from './store.ts';
+export {
+  createApiClient,
+  type ApiClient,
+  type ApiError,
+  type ApiErrorKind,
+  type ApiOptions,
+  type Result,
+  type SiteStatus,
+} from './api.ts';
+export {
+  createSubmission,
+  isTerminal,
+  type Submission,
+  type SubmissionState,
+} from './submission.ts';
+export {
+  useEditStore,
+  useRows,
+  useStatus,
+  useSubmit,
+  type RowsState,
+} from './hooks.ts';
