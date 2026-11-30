@@ -33,6 +33,18 @@ importers:
         specifier: 21.2.4
         version: 21.2.4
 
+  packages/copy-editor:
+    devDependencies:
+      '@fwd-stack/tsconfig':
+        specifier: workspace:*
+        version: link:../tsconfig
+      '@types/node':
+        specifier: ^24.0.0
+        version: 24.19.2
+      typescript:
+        specifier: ^5.9.0
+        version: 5.9.3
+
   packages/eslint-config:
     dependencies:
       '@eslint/js':
