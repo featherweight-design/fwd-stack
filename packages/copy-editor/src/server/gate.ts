@@ -1,12 +1,5 @@
 import type { CopyHost } from '../core/types.ts';
-
-function report(host: CopyHost, tag: string, err: unknown): void {
-  try {
-    host.hooks?.report?.(tag, err);
-  } catch {
-    // A failing reporter must not change the gate result.
-  }
-}
+import { report } from './http.ts';
 
 /**
  * Host name the platform resolved for this request: the hostname of `req.url`, port stripped and
@@ -45,8 +38,4 @@ export async function gate(
     report(host, 'copy-editor.gate', err);
     return null;
   }
-}
-
-export function notFound(): Response {
-  return new Response(null, { status: 404 });
 }

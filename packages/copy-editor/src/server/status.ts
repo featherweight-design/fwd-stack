@@ -1,7 +1,7 @@
 import type { CopyHost } from '../core/types.ts';
+import { gate } from './gate.ts';
 import { BRANCH_PATTERN, findStatus } from './github.ts';
-import { gate, notFound } from './gate.ts';
-import { json } from './rows.ts';
+import { json, notFound } from './http.ts';
 
 export async function statusHandler(
   host: CopyHost,

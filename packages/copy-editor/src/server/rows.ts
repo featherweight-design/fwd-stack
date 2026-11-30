@@ -1,13 +1,6 @@
 import type { CopyHost } from '../core/types.ts';
-import { gate, notFound } from './gate.ts';
-
-export function json(
-  body: unknown,
-  status = 200,
-  headers?: Record<string, string>,
-) {
-  return Response.json(body, { status, ...(headers ? { headers } : {}) });
-}
+import { gate } from './gate.ts';
+import { json, notFound, report } from './http.ts';
 
 export async function rowsHandler(
   host: CopyHost,
@@ -18,11 +11,7 @@ export async function rowsHandler(
   try {
     return json({ rows: await host.listStrings() });
   } catch (err) {
-    try {
-      host.hooks?.report?.('copy-editor.rows', err);
-    } catch {
-      // ignore
-    }
+    report(host, 'copy-editor.rows', err);
     return json({ error: 'rows unavailable' }, 500);
   }
 }

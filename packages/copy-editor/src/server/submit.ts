@@ -1,8 +1,8 @@
 import { checkEdits, parseSubmission } from '../core/submission.ts';
 import type { CopyHost } from '../core/types.ts';
-import { gate, notFound } from './gate.ts';
+import { gate } from './gate.ts';
 import { dispatchWorkflow, hasToken } from './github.ts';
-import { json } from './rows.ts';
+import { json, notFound, report } from './http.ts';
 
 const DEFAULT_MAX_BYTES = 256 * 1024;
 const RATE_SECONDS = 60;
@@ -15,22 +15,75 @@ export function newBranch(): string {
   return `copy-edit/${Date.now().toString(36)}-${rand}`;
 }
 
-/** Default limiter: one submit per editor per 60s. Per process; a host with many instances sets a hook. */
-function defaultRateLimit(): (id: string) => Promise<number | null> {
-  const last = new Map<string, number>();
-  return async (id) => {
-    const now = Date.now();
-    const prev = last.get(id);
-    if (prev !== undefined && now - prev < RATE_SECONDS * 1000) {
-      return Math.ceil((RATE_SECONDS * 1000 - (now - prev)) / 1000);
+type Body = { ok: true; text: string } | { ok: false; status: 400 | 413 };
+
+/** Content-Length first, then a streamed read with a running byte count. */
+export async function readBody(req: Request, max: number): Promise<Body> {
+  const declared = Number(req.headers.get('content-length'));
+  if (Number.isFinite(declared) && declared > max) {
+    return { ok: false, status: 413 };
+  }
+  try {
+    if (req.body === null) return { ok: true, text: await req.text() };
+    const reader = req.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > max) {
+        await reader.cancel().catch(() => undefined);
+        return { ok: false, status: 413 };
+      }
+      chunks.push(value);
     }
-    last.set(id, now);
-    return null;
+    const all = new Uint8Array(total);
+    let at = 0;
+    for (const c of chunks) {
+      all.set(c, at);
+      at += c.byteLength;
+    }
+    return { ok: true, text: new TextDecoder().decode(all) };
+  } catch {
+    return { ok: false, status: 400 };
+  }
+}
+
+type Limiter = {
+  /** Seconds to wait, or null when allowed (and the slot is held). */
+  take(id: string): Promise<number | null>;
+  /** Give the slot back after a failed dispatch. Custom hooks cannot release. */
+  release(id: string): void;
+};
+
+/** Default: one submit per editor per 60s, in memory per process. Expired entries are swept. */
+function defaultLimiter(): Limiter {
+  const last = new Map<string, number>();
+  return {
+    async take(id) {
+      const now = Date.now();
+      for (const [k, t] of last) {
+        if (now - t >= RATE_SECONDS * 1000) last.delete(k);
+      }
+      const prev = last.get(id);
+      if (prev !== undefined) {
+        return Math.ceil((RATE_SECONDS * 1000 - (now - prev)) / 1000);
+      }
+      last.set(id, now);
+      return null;
+    },
+    release(id) {
+      last.delete(id);
+    },
   };
 }
 
 export function makeSubmit(host: CopyHost, fetchImpl?: typeof fetch) {
-  const limiter = host.hooks?.rateLimit ?? defaultRateLimit();
+  const hook = host.hooks?.rateLimit;
+  const limiter: Limiter = hook
+    ? { take: hook, release: () => undefined }
+    : defaultLimiter();
   return async (req: Request): Promise<Response> => {
     const editor = await gate(host, req);
     if (!editor) return notFound();
@@ -38,23 +91,22 @@ export function makeSubmit(host: CopyHost, fetchImpl?: typeof fetch) {
       return json({ error: 'method not allowed' }, 405);
 
     const max = host.maxBodyBytes ?? DEFAULT_MAX_BYTES;
-    const declared = Number(req.headers.get('content-length'));
-    if (Number.isFinite(declared) && declared > max) {
-      return json({ error: 'body too large' }, 413);
+    const body = await readBody(req, max);
+    if (!body.ok) {
+      return json(
+        { error: body.status === 413 ? 'body too large' : 'unreadable body' },
+        body.status,
+      );
     }
-    const text = await req.text();
-    const parsed = parseSubmission(text, max);
+    const parsed = parseSubmission(body.text, max);
     if (!parsed.ok) return json({ error: parsed.reason }, parsed.status);
+    if (parsed.edits.length === 0) return json({ error: 'no edits' }, 422);
 
     let rows;
     try {
       rows = new Map((await host.listStrings()).map((r) => [r.key, r]));
     } catch (err) {
-      try {
-        host.hooks?.report?.('copy-editor.submit', err);
-      } catch {
-        // ignore
-      }
+      report(host, 'copy-editor.submit', err);
       return json({ error: 'rows unavailable' }, 500);
     }
     const checked = checkEdits(parsed.edits, rows, host.validate);
@@ -64,11 +116,16 @@ export function makeSubmit(host: CopyHost, fetchImpl?: typeof fetch) {
         checked.status,
       );
     }
-    if (parsed.edits.length === 0) return json({ error: 'no edits' }, 422);
 
     if (!hasToken(host)) return json({ error: 'not configured' }, 503);
 
-    const wait = await limiter(editor.id);
+    let wait: number | null;
+    try {
+      wait = await limiter.take(editor.id);
+    } catch (err) {
+      report(host, 'copy-editor.rateLimit', err);
+      return json({ error: 'rate limiter unavailable' }, 503);
+    }
     if (wait !== null) {
       return json({ error: 'rate limited' }, 429, {
         'retry-after': String(Math.max(1, Math.ceil(wait))),
@@ -82,6 +139,7 @@ export function makeSubmit(host: CopyHost, fetchImpl?: typeof fetch) {
       fetchImpl,
     );
     if (!sent.ok) {
+      limiter.release(editor.id);
       const error =
         sent.status === 413 ? 'edits too large to dispatch' : 'dispatch failed';
       return json({ error }, sent.status);

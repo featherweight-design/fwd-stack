@@ -263,3 +263,221 @@ test('status reports failed for a failed run and none when unknown', async () =>
   );
   assert.deepEqual(await r2.json(), { state: 'none' });
 });
+
+test('default rate slot is released when dispatch fails', async () => {
+  let n = 0;
+  const impl = (async () =>
+    new Response(null, { status: n++ === 0 ? 500 : 204 })) as typeof fetch;
+  const h = createHandlers(makeHost(), impl);
+  assert.equal((await h.submit(post({ edits: [edit] }))).status, 502);
+  assert.equal((await h.submit(post({ edits: [edit] }))).status, 202);
+  assert.equal((await h.submit(post({ edits: [edit] }))).status, 429);
+});
+
+test('default rate slot is not consumed by a rejected submit', async () => {
+  const h = createHandlers(makeHost(), stubFetch().impl);
+  assert.equal(
+    (await h.submit(post({ edits: [{ ...edit, from: 'Old' }] }))).status,
+    409,
+  );
+  assert.equal((await h.submit(post({ edits: [edit] }))).status, 202);
+});
+
+test('default rate limit expires after 60 seconds', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  const h = createHandlers(makeHost(), stubFetch().impl);
+  assert.equal((await h.submit(post({ edits: [edit] }))).status, 202);
+  t.mock.timers.tick(61_000);
+  assert.equal((await h.submit(post({ edits: [edit] }))).status, 202);
+});
+
+test('custom rateLimit is not called when checks fail, called once on success', async () => {
+  let n = 0;
+  const host = makeHost({
+    hooks: {
+      rateLimit: async () => {
+        n += 1;
+        return null;
+      },
+    },
+  });
+  const h = createHandlers(host, stubFetch().impl);
+  await h.submit(post({ edits: [{ ...edit, from: 'Old' }] }));
+  await h.submit(post({ edits: [] }));
+  await h.submit(post('nope'));
+  assert.equal(n, 0);
+  assert.equal((await h.submit(post({ edits: [edit] }))).status, 202);
+  assert.equal(n, 1);
+});
+
+test('submit 503 when the rate limiter throws, with no detail', async () => {
+  const tags: string[] = [];
+  const host = makeHost({
+    hooks: {
+      rateLimit: async () => {
+        throw new Error('redis host 10.0.0.1');
+      },
+      report: (t) => void tags.push(t),
+    },
+  });
+  const { impl, calls } = stubFetch();
+  const r = await createHandlers(host, impl).submit(post({ edits: [edit] }));
+  assert.equal(r.status, 503);
+  assert.ok(!(await r.text()).includes('redis'));
+  assert.deepEqual(tags, ['copy-editor.rateLimit']);
+  assert.equal(calls.length, 0);
+});
+
+test('a streamed body is aborted past the cap without reading it all', async () => {
+  let pulled = 0;
+  let cancelled = false;
+  const stream = new ReadableStream<Uint8Array>({
+    pull(c) {
+      pulled += 1;
+      c.enqueue(new Uint8Array(10));
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  const req = new Request(url(), {
+    method: 'POST',
+    body: stream,
+    duplex: 'half',
+  } as RequestInit);
+  const r = await createHandlers(
+    makeHost({ maxBodyBytes: 25 }),
+    stubFetch().impl,
+  ).submit(req);
+  assert.equal(r.status, 413);
+  assert.ok(cancelled);
+  assert.ok(pulled < 10);
+});
+
+test('submit 400 when the body cannot be read', async () => {
+  const stream = new ReadableStream<Uint8Array>({
+    pull(c) {
+      c.error(new Error('socket reset'));
+    },
+  });
+  const req = new Request(url(), {
+    method: 'POST',
+    body: stream,
+    duplex: 'half',
+  } as RequestInit);
+  const r = await createHandlers(makeHost(), stubFetch().impl).submit(req);
+  assert.equal(r.status, 400);
+  assert.ok(!(await r.text()).includes('socket'));
+});
+
+test('empty edits are refused before any host I/O', async () => {
+  let listed = 0;
+  const host = makeHost({
+    listStrings: async () => {
+      listed += 1;
+      return [];
+    },
+  });
+  const r = await createHandlers(host, stubFetch().impl).submit(
+    post({ edits: [] }),
+  );
+  assert.equal(r.status, 422);
+  assert.equal(listed, 0);
+});
+
+test('dispatch non-204 reports the status number only and drains the body', async () => {
+  const reports: string[] = [];
+  let cancelled = false;
+  const failing = (async () =>
+    new Response(
+      new ReadableStream({
+        start(c) {
+          c.enqueue(new TextEncoder().encode('secret body'));
+        },
+        cancel() {
+          cancelled = true;
+        },
+      }),
+      { status: 403 },
+    )) as unknown as typeof fetch;
+  const host = makeHost({
+    hooks: { report: (_t, e) => void reports.push(String(e)) },
+  });
+  const r = await createHandlers(host, failing).submit(post({ edits: [edit] }));
+  assert.equal(r.status, 502);
+  assert.ok(cancelled);
+  assert.equal(reports.length, 1);
+  assert.ok(reports[0]!.includes('403'));
+  assert.ok(!reports[0]!.includes('secret body'));
+});
+
+test('dispatch passes a 422 from GitHub through', async () => {
+  const r = await createHandlers(makeHost(), stubFetch(422).impl).submit(
+    post({ edits: [edit] }),
+  );
+  assert.equal(r.status, 422);
+});
+
+test('status matches the branch as a whole word, not a substring', async () => {
+  const { impl, calls } = stubFetch(200, [
+    [],
+    {
+      workflow_runs: [
+        {
+          display_title: 'copy-edit copy-edit/abc-12',
+          status: 'in_progress',
+          conclusion: null,
+        },
+      ],
+    },
+  ]);
+  const h = createHandlers(makeHost(), impl);
+  const r = await h.status(new Request(url('/s?branch=copy-edit/abc-1')));
+  assert.deepEqual(await r.json(), { state: 'none' });
+  assert.ok(calls[1]!.url.includes('per_page=100'));
+});
+
+test('status exact title token matches', async () => {
+  const { impl } = stubFetch(200, [
+    [],
+    {
+      workflow_runs: [
+        {
+          display_title: 'copy-edit copy-edit/abc-1',
+          status: 'in_progress',
+          conclusion: null,
+        },
+      ],
+    },
+  ]);
+  const r = await createHandlers(makeHost(), impl).status(
+    new Request(url('/s?branch=copy-edit/abc-1')),
+  );
+  assert.deepEqual(await r.json(), { state: 'running' });
+});
+
+for (const code of [401, 403, 404, 429, 500]) {
+  test(`status returns error and reports ${code} when GitHub is not OK`, async () => {
+    const reports: string[] = [];
+    const host = makeHost({
+      hooks: { report: (_t, e) => void reports.push(String(e)) },
+    });
+    const r = await createHandlers(host, stubFetch(code).impl).status(
+      new Request(url('/s?branch=copy-edit/abc-1')),
+    );
+    assert.deepEqual(await r.json(), { state: 'error' });
+    assert.ok(reports[0]!.includes(String(code)));
+  });
+}
+
+test('status returns error when the run lookup is not OK', async () => {
+  let n = 0;
+  const impl = (async () =>
+    n++ === 0
+      ? new Response('[]', { status: 200 })
+      : new Response(null, { status: 503 })) as unknown as typeof fetch;
+  const r = await createHandlers(makeHost(), impl).status(
+    new Request(url('/s?branch=copy-edit/abc-1')),
+  );
+  assert.deepEqual(await r.json(), { state: 'error' });
+});

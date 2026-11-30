@@ -1,4 +1,5 @@
 import type { CopyHost } from '../core/types.ts';
+import { drain, report } from './http.ts';
 
 type Fetch = typeof fetch;
 
@@ -6,6 +7,11 @@ type Fetch = typeof fetch;
 export const MAX_INPUT_CHARS = 65535;
 
 export const BRANCH_PATTERN = /^copy-edit\/[0-9a-z-]+$/;
+
+export type Status = {
+  state: 'none' | 'running' | 'pr' | 'failed' | 'error';
+  prUrl?: string;
+};
 
 /** True when the dispatch token env var is set. The value is never exposed. */
 export function hasToken(host: CopyHost): boolean {
@@ -33,13 +39,9 @@ function call(
   });
 }
 
-function reportFailure(host: CopyHost, tag: string): void {
-  try {
-    // Fixed message: raw errors from the transport are not forwarded.
-    host.hooks?.report?.(tag, new Error('github request failed'));
-  } catch {
-    // ignore
-  }
+/** Report a failed GitHub call by tag and HTTP status number only, never the body. */
+function reportHttp(host: CopyHost, tag: string, status: number): void {
+  report(host, tag, new Error(`github http ${status}`));
 }
 
 export async function dispatchWorkflow(
@@ -57,10 +59,12 @@ export async function dispatchWorkflow(
       { method: 'POST', body: JSON.stringify({ ref: baseBranch, inputs }) },
     );
     if (res.status === 204) return { ok: true };
-    reportFailure(host, 'copy-editor.dispatch');
+    await drain(res);
+    reportHttp(host, 'copy-editor.dispatch', res.status);
     return { ok: false, status: res.status === 422 ? 422 : 502 };
   } catch {
-    reportFailure(host, 'copy-editor.dispatch');
+    // Fixed message: raw transport errors are not forwarded.
+    report(host, 'copy-editor.dispatch', new Error('github request failed'));
     return { ok: false, status: 502 };
   }
 }
@@ -73,12 +77,12 @@ async function json(res: Response): Promise<unknown> {
   }
 }
 
-/** PR for the head branch, else the workflow run whose title carries the branch. */
+/** PR for the head branch, else the workflow run whose title has the branch as a whole word. */
 export async function findStatus(
   host: CopyHost,
   branch: string,
   fetchImpl: Fetch = fetch,
-): Promise<{ state: 'none' | 'running' | 'pr' | 'failed'; prUrl?: string }> {
+): Promise<Status> {
   const { repo, workflowFile } = host.target;
   const owner = repo.split('/')[0] ?? '';
   try {
@@ -88,49 +92,56 @@ export async function findStatus(
       `/repos/${repo}/pulls?state=all&head=${encodeURIComponent(`${owner}:${branch}`)}`,
       { method: 'GET' },
     );
-    if (prRes.ok) {
-      const prs = await json(prRes);
-      const first = Array.isArray(prs) ? (prs[0] as unknown) : undefined;
-      const url =
-        typeof first === 'object' && first !== null && 'html_url' in first
-          ? first.html_url
-          : undefined;
-      if (typeof url === 'string') return { state: 'pr', prUrl: url };
+    if (!prRes.ok) {
+      await drain(prRes);
+      reportHttp(host, 'copy-editor.status', prRes.status);
+      return { state: 'error' };
     }
+    const prs = await json(prRes);
+    const first = Array.isArray(prs) ? (prs[0] as unknown) : undefined;
+    const url =
+      typeof first === 'object' && first !== null && 'html_url' in first
+        ? first.html_url
+        : undefined;
+    if (typeof url === 'string') return { state: 'pr', prUrl: url };
+
     const runRes = await call(
       host,
       fetchImpl,
-      `/repos/${repo}/actions/workflows/${encodeURIComponent(workflowFile)}/runs?event=workflow_dispatch&per_page=30`,
+      `/repos/${repo}/actions/workflows/${encodeURIComponent(workflowFile)}/runs?event=workflow_dispatch&per_page=100`,
       { method: 'GET' },
     );
-    if (runRes.ok) {
-      const data = await json(runRes);
-      const runs =
-        typeof data === 'object' && data !== null && 'workflow_runs' in data
-          ? data.workflow_runs
-          : undefined;
-      if (Array.isArray(runs)) {
-        for (const r of runs as unknown[]) {
-          const run = r as {
-            display_title?: unknown;
-            status?: unknown;
-            conclusion?: unknown;
-          } | null;
-          if (
-            typeof run?.display_title !== 'string' ||
-            !run.display_title.includes(branch)
-          ) {
-            continue;
-          }
-          if (run.status !== 'completed') return { state: 'running' };
-          if (run.conclusion === 'success') return { state: 'none' };
-          return { state: 'failed' };
+    if (!runRes.ok) {
+      await drain(runRes);
+      reportHttp(host, 'copy-editor.status', runRes.status);
+      return { state: 'error' };
+    }
+    const data = await json(runRes);
+    const runs =
+      typeof data === 'object' && data !== null && 'workflow_runs' in data
+        ? data.workflow_runs
+        : undefined;
+    if (Array.isArray(runs)) {
+      for (const r of runs as unknown[]) {
+        const run = r as {
+          display_title?: unknown;
+          status?: unknown;
+          conclusion?: unknown;
+        } | null;
+        if (
+          typeof run?.display_title !== 'string' ||
+          !run.display_title.split(/\s+/).includes(branch)
+        ) {
+          continue;
         }
+        if (run.status !== 'completed') return { state: 'running' };
+        if (run.conclusion === 'success') return { state: 'none' };
+        return { state: 'failed' };
       }
     }
     return { state: 'none' };
   } catch {
-    reportFailure(host, 'copy-editor.status');
-    return { state: 'none' };
+    report(host, 'copy-editor.status', new Error('github request failed'));
+    return { state: 'error' };
   }
 }
