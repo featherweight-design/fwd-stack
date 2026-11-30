@@ -154,8 +154,10 @@ test('hitTest picks the smallest box and walk follows reading order', () => {
   assert.equal(hitTest(items, 100, 100)?.id, 1);
   assert.equal(hitTest(items, 250, 250), null);
   assert.equal(walk(items, null, 1), 1);
-  assert.equal(walk(items, 3, 1), 1);
-  assert.equal(walk(items, 1, -1), 3);
+  // Reading order is 1, 3, 2 (top first, then left to right).
+  assert.equal(walk(items, 3, 1), 2);
+  assert.equal(walk(items, 2, 1), 1);
+  assert.equal(walk(items, 1, -1), 2);
   assert.equal(walk([], null, 1), null);
 });
 
