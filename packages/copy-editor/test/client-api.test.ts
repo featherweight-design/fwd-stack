@@ -1,7 +1,17 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { createApiClient } from '../src/client/api.ts';
-import { createSubmission, isTerminal } from '../src/client/submission.ts';
+import {
+  createApiClient,
+  MAX_RETRY_AFTER,
+  parseRetryAfter,
+} from '../src/client/api.ts';
+import {
+  createSubmission,
+  isTerminal,
+  pollStatus,
+  retryDelayMs,
+  type StatusPoll,
+} from '../src/client/submission.ts';
 
 type Call = { url: string; init: RequestInit };
 function stub(respond: (call: Call) => Response | Promise<Response>): {
@@ -173,4 +183,103 @@ test('submission surfaces 409 as stale and 429 retry time', async () => {
   const lt = limited.getState();
   assert.ok(lt.phase === 'error' && lt.error.retryAfter === 30);
   assert.equal(await limited.submit([]), false);
+});
+
+test('Retry-After: digits only, HTTP date, clamped, bad forms refused', () => {
+  const now = Date.parse('2026-01-01T00:00:00Z');
+  assert.equal(parseRetryAfter('12', now), 12);
+  assert.equal(parseRetryAfter('12abc', now), null);
+  assert.equal(parseRetryAfter('-5', now), null);
+  assert.equal(parseRetryAfter('0', now), null);
+  assert.equal(parseRetryAfter('1.5', now), null);
+  assert.equal(parseRetryAfter(null, now), null);
+  assert.equal(parseRetryAfter('Thu, 01 Jan 2026 00:00:30 GMT', now), 30);
+  assert.equal(parseRetryAfter('Wed, 31 Dec 2025 23:00:00 GMT', now), null);
+  assert.equal(parseRetryAfter('99999999', now), MAX_RETRY_AFTER);
+});
+
+function poll(
+  responses: Response[],
+  opts: Parameters<typeof pollStatus>[3] = {},
+): Promise<StatusPoll[]> {
+  const queue = [...responses];
+  const c = client(
+    stub(() => queue.shift() ?? Response.json({ state: 'running' })),
+  );
+  const seen: StatusPoll[] = [];
+  return new Promise((resolve) => {
+    pollStatus(
+      c,
+      'b',
+      (p) => {
+        seen.push(p);
+        if (p.phase !== 'status' || isTerminal(p.status)) resolve(seen);
+      },
+      { intervalMs: 0, ...opts },
+    );
+  });
+}
+const fail = (status: number) => new Response(null, { status });
+const run = () => Response.json({ state: 'running' });
+
+test('poll retries transient failures and keeps going', async () => {
+  const seen = await poll([
+    fail(503),
+    fail(503),
+    Response.json({ state: 'pr' }),
+  ]);
+  assert.deepEqual(seen.at(-1), { phase: 'status', status: { state: 'pr' } });
+});
+
+test('poll surfaces the error after three failures in a row', async () => {
+  const seen = await poll([fail(503), fail(500), fail(503)]);
+  const last = seen.at(-1);
+  assert.ok(last?.phase === 'error' && last.error.kind === 'unavailable');
+});
+
+test('a success resets the failure count', async () => {
+  const seen = await poll([
+    fail(503),
+    fail(503),
+    run(),
+    fail(503),
+    fail(503),
+    Response.json({ state: 'failed' }),
+  ]);
+  assert.deepEqual(seen.at(-1), {
+    phase: 'status',
+    status: { state: 'failed' },
+  });
+});
+
+test('poll treats 404 as terminal at once and honors a 429', async () => {
+  const seen = await poll([fail(404)]);
+  assert.ok(seen[0]?.phase === 'error' && seen[0].error.kind === 'not-found');
+  assert.equal(
+    retryDelayMs({ kind: 'rate-limited', status: 429, retryAfter: 30 }, 3000),
+    30000,
+  );
+  assert.equal(retryDelayMs({ kind: 'network', status: 0 }, 3000), 3000);
+  const r429 = await poll([
+    new Response(null, { status: 429 }),
+    Response.json({ state: 'pr' }),
+  ]);
+  assert.equal(r429.at(-1)?.phase, 'status');
+});
+
+test('poll ends in timeout after maxPolls', async () => {
+  const queue: StatusPoll[] = [];
+  await new Promise<void>((resolve) => {
+    pollStatus(
+      client(stub(() => run())),
+      'b',
+      (p) => {
+        queue.push(p);
+        if (p.phase === 'timeout') resolve();
+      },
+      { intervalMs: 0, maxPolls: 3 },
+    );
+  });
+  assert.equal(queue.length, 4);
+  assert.deepEqual(queue.at(-1), { phase: 'timeout' });
 });

@@ -1,35 +1,65 @@
 import type { CopyString } from '../core/types.ts';
 
+export type Matcher = (dom: string) => Match | null;
 export type Match = { row: CopyString; values: Record<string, string> };
 
 const FILL = /\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
 
-function escape(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
+type Filled = { row: CopyString; lits: string[]; names: string[] };
 
-/** Anchored pattern for a row whose text has literal `{name}` placeholders. */
-function compile(row: CopyString): { re: RegExp; names: string[] } | null {
+/** Literal pieces and placeholder names of a row: lits has one more entry than names. */
+function compile(row: CopyString): Filled | null {
   if (row.fills.length === 0) return null;
+  const lits: string[] = [];
   const names: string[] = [];
-  let src = '';
   let last = 0;
   for (const m of row.text.matchAll(FILL)) {
-    src += `${escape(row.text.slice(last, m.index))}([\\s\\S]+?)`;
+    lits.push(row.text.slice(last, m.index));
     names.push(m[1]!);
     last = m.index + m[0].length;
   }
   if (names.length === 0) return null;
-  return { re: new RegExp(`^${src}${escape(row.text.slice(last))}$`), names };
+  lits.push(row.text.slice(last));
+  return { row, lits, names };
+}
+
+/**
+ * Glob-style match: each placeholder takes at least one character and the literals between them are
+ * placed leftmost. That is linear in the input, with no regex backtracking, so a long near-match
+ * string cannot stall the page.
+ */
+function fillValues(
+  dom: string,
+  { lits, names }: Filled,
+): Record<string, string> | null {
+  const first = lits[0]!;
+  const last = lits[lits.length - 1]!;
+  if (!dom.startsWith(first) || !dom.endsWith(last)) return null;
+  const values: Record<string, string> = {};
+  const put = (name: string, v: string): boolean => {
+    if (Object.hasOwn(values, name) && values[name] !== v) return false;
+    values[name] = v;
+    return true;
+  };
+  let pos = first.length;
+  for (let i = 1; i < names.length; i++) {
+    const lit = lits[i]!;
+    const at = dom.indexOf(lit, pos + 1);
+    if (at < 0 || !put(names[i - 1]!, dom.slice(pos, at))) return null;
+    pos = at + lit.length;
+  }
+  const end = dom.length - last.length;
+  if (end < pos + 1 || !put(names[names.length - 1]!, dom.slice(pos, end))) {
+    return null;
+  }
+  return values;
 }
 
 /**
  * Index rows once, then match many DOM strings. Exact text wins over fill-aware. Two rows with the
  * same exact text, or two fill-aware candidates, are ambiguous and match nothing.
  */
-export function createMatcher(
-  rows: CopyString[],
-): (dom: string) => Match | null {
+export function createMatcher(rows: CopyString[]): Matcher {
   const exact = new Map<string, CopyString[]>();
   for (const row of rows) {
     const list = exact.get(row.text);
@@ -38,32 +68,36 @@ export function createMatcher(
   }
   const filled = rows.flatMap((row) => {
     const c = compile(row);
-    return c ? [{ row, ...c }] : [];
+    return c ? [c] : [];
   });
   return (dom) => {
     const hit = exact.get(dom);
     if (hit) return hit.length === 1 ? { row: hit[0]!, values: {} } : null;
     const found: Match[] = [];
-    for (const { row, re, names } of filled) {
-      const m = re.exec(dom);
-      if (!m) continue;
-      const values: Record<string, string> = {};
-      let consistent = true;
-      names.forEach((name, i) => {
-        const v = m[i + 1]!;
-        if (name in values && values[name] !== v) consistent = false;
-        values[name] = v;
-      });
-      if (consistent) found.push({ row, values });
+    for (const f of filled) {
+      const values = fillValues(dom, f);
+      if (values) found.push({ row: f.row, values });
     }
     return found.length === 1 ? found[0]! : null;
   };
 }
 
+const cache = new WeakMap<CopyString[], Matcher>();
+
+/** One matcher per rows array, so repeated calls do not rebuild the index. */
+export function matcherFor(rows: CopyString[]): Matcher {
+  let m = cache.get(rows);
+  if (!m) {
+    m = createMatcher(rows);
+    cache.set(rows, m);
+  }
+  return m;
+}
+
 export function matchText(dom: string, rows: CopyString[]): CopyString | null {
-  return createMatcher(rows)(dom)?.row ?? null;
+  return matcherFor(rows)(dom)?.row ?? null;
 }
 
 export function matchWithValues(dom: string, rows: CopyString[]): Match | null {
-  return createMatcher(rows)(dom);
+  return matcherFor(rows)(dom);
 }

@@ -49,3 +49,61 @@ export function createSubmission(client: ApiClient): Submission {
 export function isTerminal(s: SiteStatus): boolean {
   return s.state === 'pr' || s.state === 'failed' || s.state === 'error';
 }
+
+export type StatusPoll =
+  | { phase: 'status'; status: SiteStatus }
+  | { phase: 'error'; error: ApiError }
+  | { phase: 'timeout' };
+
+const TRANSIENT = new Set(['network', 'unavailable', 'rate-limited']);
+
+/** Wait before the next poll after a failure: a 429's Retry-After, else the normal interval. */
+export function retryDelayMs(error: ApiError, intervalMs: number): number {
+  return Math.max(intervalMs, (error.retryAfter ?? 0) * 1000);
+}
+
+/**
+ * Poll until the server says `pr`, `failed` or `error`. A failed call is retried when transient
+ * (network, 429, 5xx) and surfaced after `maxFailures` in a row. Running out of polls ends in
+ * `timeout`. Returns a stop function.
+ */
+export function pollStatus(
+  client: ApiClient,
+  branch: string,
+  onUpdate: (p: StatusPoll) => void,
+  opts: { intervalMs?: number; maxPolls?: number; maxFailures?: number } = {},
+): () => void {
+  const { intervalMs = 3000, maxPolls = 200, maxFailures = 3 } = opts;
+  let live = true;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let polls = 0;
+  let failures = 0;
+  const later = (ms: number): void => {
+    timer = setTimeout(() => void tick(), ms);
+  };
+  const tick = async (): Promise<void> => {
+    const res = await client.status(branch);
+    if (!live) return;
+    polls++;
+    if (res.ok) {
+      failures = 0;
+      onUpdate({ phase: 'status', status: res.data });
+      if (isTerminal(res.data)) return;
+    } else {
+      failures++;
+      if (!TRANSIENT.has(res.error.kind) || failures >= maxFailures) {
+        onUpdate({ phase: 'error', error: res.error });
+        return;
+      }
+      if (polls >= maxPolls) return onUpdate({ phase: 'timeout' });
+      return later(retryDelayMs(res.error, intervalMs));
+    }
+    if (polls >= maxPolls) return onUpdate({ phase: 'timeout' });
+    later(intervalMs);
+  };
+  void tick();
+  return () => {
+    live = false;
+    clearTimeout(timer);
+  };
+}

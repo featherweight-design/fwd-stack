@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import type { CopyString } from '../core/types.ts';
-import type { ApiClient, ApiError, SiteStatus } from './api.ts';
+import type { ApiClient, ApiError } from './api.ts';
 import type { EditStore } from './store.ts';
-import { createSubmission, isTerminal } from './submission.ts';
+import { createSubmission, pollStatus, type StatusPoll } from './submission.ts';
 
 export type RowsState =
   | { status: 'loading' }
@@ -15,6 +15,7 @@ export type RowsState =
 export function useRows(client: ApiClient): RowsState {
   const [state, setState] = useState<RowsState>({ status: 'loading' });
   useEffect(() => {
+    setState({ status: 'loading' });
     let live = true;
     void client.rows().then((res) => {
       if (!live) return;
@@ -39,34 +40,23 @@ export function useSubmit(client: ApiClient) {
   return { state, submit: submission.submit, reset: submission.reset };
 }
 
-/** Poll the status of a submitted branch until it reaches a PR, a failure or an error. */
+/** Poll the status of a submitted branch. See `pollStatus` for retry and timeout rules. */
 export function useStatus(
   client: ApiClient,
   branch: string | null,
-  opts: { intervalMs?: number; maxPolls?: number } = {},
-): SiteStatus | ApiError | null {
-  const [value, setValue] = useState<SiteStatus | ApiError | null>(null);
-  const { intervalMs = 3000, maxPolls = 200 } = opts;
+  opts: { intervalMs?: number; maxPolls?: number; maxFailures?: number } = {},
+): StatusPoll | null {
+  const [value, setValue] = useState<StatusPoll | null>(null);
+  const { intervalMs, maxPolls, maxFailures } = opts;
   useEffect(() => {
     setValue(null);
     if (!branch) return;
-    let live = true;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let polls = 0;
-    const tick = async (): Promise<void> => {
-      const res = await client.status(branch);
-      if (!live) return;
-      polls++;
-      setValue(res.ok ? res.data : res.error);
-      const done = !res.ok || isTerminal(res.data) || polls >= maxPolls;
-      if (!done) timer = setTimeout(() => void tick(), intervalMs);
-    };
-    void tick();
-    return () => {
-      live = false;
-      clearTimeout(timer);
-    };
-  }, [client, branch, intervalMs, maxPolls]);
+    return pollStatus(client, branch, setValue, {
+      ...(intervalMs !== undefined && { intervalMs }),
+      ...(maxPolls !== undefined && { maxPolls }),
+      ...(maxFailures !== undefined && { maxFailures }),
+    });
+  }, [client, branch, intervalMs, maxPolls, maxFailures]);
   return value;
 }
 

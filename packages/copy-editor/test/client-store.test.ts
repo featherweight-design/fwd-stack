@@ -132,3 +132,51 @@ test('stored data with a different version or bad shape is ignored', () => {
     { b: { from: 'p', to: 'q' } },
   );
 });
+
+test('a __proto__ key round-trips as data', () => {
+  const storage = memoryStorage();
+  const store = createEditStore(KEY, { storage, events: null });
+  store.set('__proto__', 'x', 'y');
+  assert.deepEqual(Object.keys(store.get()), ['__proto__']);
+  assert.equal(Object.getPrototypeOf(store.get()), Object.prototype);
+  const again = createEditStore(KEY, { storage, events: null });
+  assert.deepEqual(again.entries(), [{ key: '__proto__', from: 'y', to: 'x' }]);
+});
+
+test('another tab write does not discard an edit that failed to save', () => {
+  const map = new Map<string, string>();
+  const storage: StorageLike = {
+    getItem: (k) => map.get(k) ?? null,
+    setItem: () => {
+      throw new Error('quota');
+    },
+    removeItem: (k) => void map.delete(k),
+  };
+  let fire: (e: { key: string | null }) => void = () => undefined;
+  const events: StorageEvents = {
+    addEventListener: (_t, fn) => void (fire = fn),
+    removeEventListener: () => undefined,
+  };
+  const store = createEditStore(KEY, { storage, events });
+  store.subscribe(() => undefined);
+  store.set('mine', 'a', 'o');
+  map.set(
+    KEY,
+    JSON.stringify({ v: 1, edits: { theirs: { from: 'p', to: 'q' } } }),
+  );
+  fire({ key: KEY });
+  assert.deepEqual(store.get(), { theirs: 'q', mine: 'a' });
+  fire({ key: null });
+  assert.deepEqual(store.get(), { theirs: 'q', mine: 'a' });
+});
+
+test('first subscribe re-reads what another tab saved meanwhile', () => {
+  const storage = memoryStorage();
+  const store = createEditStore(KEY, { storage, events: null });
+  storage.setItem(
+    KEY,
+    JSON.stringify({ v: 1, edits: { z: { from: 'a', to: 'b' } } }),
+  );
+  store.subscribe(() => undefined);
+  assert.deepEqual(store.get(), { z: 'b' });
+});

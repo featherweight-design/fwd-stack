@@ -2,6 +2,8 @@ export type { CopyEditorStrings } from './strings.ts';
 export { EXEMPT_ATTR, isExempt, type NodeLike } from './dom.ts';
 export {
   createMatcher,
+  matcherFor,
+  type Matcher,
   matchText,
   matchWithValues,
   type Match,
@@ -16,6 +18,7 @@ export {
 } from './store.ts';
 export {
   createApiClient,
+  parseRetryAfter,
   type ApiClient,
   type ApiError,
   type ApiErrorKind,
@@ -26,6 +29,9 @@ export {
 export {
   createSubmission,
   isTerminal,
+  pollStatus,
+  retryDelayMs,
+  type StatusPoll,
   type Submission,
   type SubmissionState,
 } from './submission.ts';

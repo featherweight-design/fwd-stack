@@ -58,8 +58,8 @@ async function toError(res: Response): Promise<ApiError> {
   const kind = KINDS[status] ?? (status >= 500 ? 'unavailable' : 'unexpected');
   const error: ApiError = { kind, status };
   if (kind === 'rate-limited') {
-    const secs = Number.parseInt(res.headers.get('retry-after') ?? '', 10);
-    if (Number.isFinite(secs) && secs > 0) error.retryAfter = secs;
+    const secs = parseRetryAfter(res.headers.get('retry-after'));
+    if (secs !== null) error.retryAfter = secs;
   }
   if (kind === 'stale' || kind === 'rejected') {
     try {
@@ -76,6 +76,25 @@ async function toError(res: Response): Promise<ApiError> {
     }
   }
   return error;
+}
+
+export const MAX_RETRY_AFTER = 3600;
+
+/** Seconds from a Retry-After header: digits only, or an HTTP date. Clamped to an hour. */
+export function parseRetryAfter(
+  value: string | null,
+  now = Date.now(),
+): number | null {
+  if (value === null) return null;
+  const v = value.trim();
+  let secs: number;
+  if (/^\d+$/.test(v)) secs = Number(v);
+  else {
+    const at = Date.parse(v);
+    if (Number.isNaN(at) || !/[A-Za-z]/.test(v)) return null;
+    secs = Math.ceil((at - now) / 1000);
+  }
+  return secs > 0 ? Math.min(secs, MAX_RETRY_AFTER) : null;
 }
 
 function isRow(r: unknown): r is CopyString {

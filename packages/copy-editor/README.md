@@ -47,12 +47,25 @@ Status: answers are reused per branch for 5s so polling does not burn the token'
   then `{name}` fills. Two candidates means no match.
 - `fillTemplate`: put values back into a template.
 - `scanDom(root, rows)`: text nodes and the `placeholder`, `title`, `alt` and `aria-label`
-  attributes that match a row. Script, style and template are skipped.
+  attributes that match a row. Text inside script, style, template and textarea is skipped; their
+  attributes are still scanned.
 - `data-copy-editor-exempt`: put it on your own chrome. The scan skips the whole subtree.
 - `createEditStore(storageKey)`: pending edits in `localStorage`. Pass a versioned key of your own.
   Falls back to memory when storage throws. `reconcile(rows)` drops edits whose row changed.
 - `createApiClient({ basePath })`: `rows()`, `submit(edits)`, `status(branch)` return
-  `{ ok, data }` or `{ ok: false, error }`. Error kinds: `unauthorized`, `not-found`, `stale`,
-  `too-large`, `rejected`, `rate-limited` (with `retryAfter`), `unavailable`, `network`.
-- Hooks: `useRows`, `useSubmit`, `useStatus`, `useEditStore`. `useRows` reports `hidden` on a 404.
+  `{ ok, data }` or `{ ok: false, error }`. Error kinds: `bad-request` (400), `unauthorized` (401
+  and 403), `not-found` (404), `stale` (409), `too-large` (413), `rejected` (422), `rate-limited`
+  (429, with `retryAfter` from digits or an HTTP date, clamped to an hour), `unavailable` (5xx),
+  `network` (fetch threw) and `unexpected` (any other status, or a 200 with a body we do not
+  recognise).
+- Hooks: `useRows`, `useSubmit`, `useStatus`, `useEditStore`. `useRows` reports `hidden` on a 404
+  and goes back to `loading` when the client changes.
+- `useStatus` / `pollStatus` retry network errors, 429 (waiting out `retryAfter`) and 5xx up to 3 in
+  a row, then surface the error. Only `pr`, `failed` and `error` from the server end the poll.
+  After `maxPolls` (default 200) the result is `{ phase: 'timeout' }`.
+- Matching is linear: each placeholder takes at least one character and long strings cannot cause
+  regex backtracking. `matcherFor(rows)` caches the index per rows array.
+- The store treats memory as the source of truth. Another tab's save is merged in, and an edit that
+  failed to save is never overwritten. A removal in another tab is not propagated; `reconcile`
+  drops edits that no longer apply. A `null` storage-event key (storage cleared) is ignored.
 - `CopyEditorStrings`: every UI string, supplied by the host.

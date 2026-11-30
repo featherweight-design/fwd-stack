@@ -4,6 +4,7 @@ import type { CopyString } from '../src/core/types.ts';
 import { fillTemplate } from '../src/client/fill.ts';
 import {
   createMatcher,
+  matcherFor,
   matchText,
   matchWithValues,
 } from '../src/client/match.ts';
@@ -51,4 +52,27 @@ test('a repeated placeholder must carry one value', () => {
   const r = row('a', '{x} and {x}', ['x']);
   assert.equal(createMatcher([r])('p and p')?.row.key, 'a');
   assert.equal(createMatcher([r])('p and q'), null);
+});
+
+test('the same rows array builds one matcher', () => {
+  const rows = [row('a', 'Hi {x}', ['x'])];
+  assert.equal(matcherFor(rows), matcherFor(rows));
+  assert.notEqual(matcherFor(rows), matcherFor([...rows]));
+  assert.equal(matchText('Hi q', rows)?.key, 'a');
+});
+
+test('a long near-match string finishes fast and does not match', () => {
+  const r = row('a', 'a {x} b {y} c {z} d', ['x', 'y', 'z']);
+  const long = `a ${'b '.repeat(50_000)} d`;
+  const t = Date.now();
+  assert.equal(createMatcher([r])(long), null);
+  assert.ok(Date.now() - t < 500);
+  assert.equal(createMatcher([r])('a 1 b 2 c 3 d')?.values.z, '3');
+});
+
+test('adjacent and edge placeholders need at least one character each', () => {
+  const r = row('a', '{x}-{y}', ['x', 'y']);
+  assert.deepEqual(createMatcher([r])('p-q')?.values, { x: 'p', y: 'q' });
+  assert.equal(createMatcher([r])('-q'), null);
+  assert.equal(createMatcher([r])('p-'), null);
 });

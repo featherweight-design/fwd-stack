@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { NodeLike } from '../src/client/dom.ts';
+import { createMatcher } from '../src/client/match.ts';
 import { scanDom } from '../src/client/scan.ts';
 import type { CopyString } from '../src/core/types.ts';
 
@@ -71,4 +72,25 @@ test('scan ignores script and style', () => {
     el('textarea', {}, [text('Welcome')]),
   ]);
   assert.deepEqual(scanDom(root, rows), []);
+});
+
+test('scan still reads attributes on script, style and textarea elements', () => {
+  const root = el('div', {}, [
+    el('textarea', { placeholder: 'Search' }, [text('Welcome')]),
+  ]);
+  assert.deepEqual(
+    scanDom(root, rows).map((h) => [h.kind, h.row.key]),
+    [['attr', 'ph']],
+  );
+});
+
+test('scan accepts a prebuilt matcher', () => {
+  const root = el('h1', {}, [text('Welcome')]);
+  let calls = 0;
+  const matcher = (dom: string) => {
+    calls++;
+    return createMatcher(rows)(dom);
+  };
+  assert.equal(scanDom(root, [], { matcher }).length, 1);
+  assert.ok(calls > 0);
 });
