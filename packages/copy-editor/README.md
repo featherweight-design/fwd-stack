@@ -81,3 +81,37 @@ Status: answers are reused per branch for 5s so polling does not burn the token'
   After `maxPolls` (default 200) or `deadlineMs` (default 10 minutes) the result is
   `{ phase: 'timeout' }`.
 - `CopyEditorStrings`: every UI string, supplied by the host.
+
+## UI
+
+`CopyEditorProvider` from `@fwd-stack/copy-editor/client` is the on-page editor. It is a port of an
+existing internal staging tool and has no Design mocks. Mount it on staging only.
+
+```tsx
+import { CopyEditorProvider } from '@fwd-stack/copy-editor/client';
+import '@fwd-stack/copy-editor/client/theme.css';
+
+<CopyEditorProvider
+  strings={strings}
+  basePath="/api/copy-editor"
+  storageKey="app:copy-edits:v1"
+>
+  {children}
+</CopyEditorProvider>;
+```
+
+- Props: `strings` (every visible string, no defaults), `basePath` (and optional `paths` to rename
+  `rows`, `submit`, `status`), `storageKey`, `children`.
+- String tokens: `{n}` in `trayTitle` and `rateLimited`, `{key}` in `stale`.
+- Rows `404` or loading or error: only `children` render. Nothing else mounts and the overlay chunk
+  is never fetched. The overlay is a lazy chunk loaded on first start.
+- While editing, the page is `inert` except nodes with `data-copy-editor-exempt`.
+- Keyboard: Enter on the door starts, Alt+Arrow walks lines, Enter opens, Esc closes the editor, then
+  the tray, then the target, then the mode.
+- Phone: first tap targets a line, second opens it. Editor and tray are bottom sheets.
+- Theme: `--copy-editor-bg`, `-fg`, `-accent`, `-border`, `-radius`, `-z`, `-muted`, `-danger`,
+  `-font`. Each has a fallback.
+- Probe (dev only, not run by CI): `e2e/probe.mjs` drives a fixture host at 390x844 and 1440x900.
+  It needs `esbuild`, `react`, `react-dom` and `playwright`, which the kit does not depend on. Set
+  `E2E_ESBUILD`, `E2E_REACT_MODULES` (a `node_modules` holding react and react-dom) and
+  `E2E_PLAYWRIGHT` to existing installs, then `node packages/copy-editor/e2e/probe.mjs`.

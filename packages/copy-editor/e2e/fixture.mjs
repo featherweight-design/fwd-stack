@@ -1,0 +1,162 @@
+// A fixture host app and a stub copy-editor server, for the phone and desktop probe. Dev-only.
+// Needs esbuild, react and react-dom, which the kit does not depend on: point E2E_ESBUILD and
+// E2E_REACT_MODULES at installs you already have (see README "UI" section).
+import { createServer } from 'node:http';
+import { createRequire } from 'node:module';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+
+export const ROWS = [
+  {
+    key: 'home.title',
+    file: 'home.ts',
+    text: 'Plan your week',
+    fills: [],
+    context: 'heading',
+    readOnly: false,
+  },
+  {
+    key: 'home.greeting',
+    file: 'home.ts',
+    text: 'Welcome back, {name}!',
+    fills: ['name'],
+    context: 'greeting',
+    readOnly: false,
+  },
+  {
+    key: 'home.support',
+    file: 'home.ts',
+    text: 'Support hours differ by region',
+    fills: [],
+    context: 'note',
+    readOnly: true,
+    readOnlyReason: 'Built by a function in code',
+  },
+  {
+    key: 'home.body',
+    file: 'home.ts',
+    text: 'A long line of text that wraps on a narrow screen so the layout has to hold up without scrolling sideways.',
+    fills: [],
+    context: 'body',
+    readOnly: false,
+  },
+  {
+    key: 'home.link',
+    file: 'home.ts',
+    text: 'Review the list',
+    fills: [],
+    context: 'link',
+    readOnly: false,
+  },
+];
+
+async function load(spec, fromEnv) {
+  const target = fromEnv ?? spec;
+  if (path.isAbsolute(target)) return createRequire(import.meta.url)(target);
+  const mod = await import(target);
+  return mod.default ?? mod;
+}
+
+/** `closed: true` answers the rows route with 404, as a gate that is shut does. */
+export async function startFixture({ closed = false } = {}) {
+  const esbuild = await load('esbuild', process.env.E2E_ESBUILD);
+  const mods = process.env.E2E_REACT_MODULES;
+  const alias = mods
+    ? {
+        react: path.join(mods, 'react'),
+        'react-dom': path.join(mods, 'react-dom'),
+      }
+    : {};
+  const built = await esbuild.build({
+    entryPoints: [path.join(here, 'fixture-client.mjs')],
+    bundle: true,
+    splitting: true,
+    format: 'esm',
+    outdir: '/out',
+    write: false,
+    jsx: 'automatic',
+    alias,
+    define: { 'process.env.NODE_ENV': '"production"' },
+    logLevel: 'error',
+  });
+  const files = new Map(
+    built.outputFiles.map((f) => [`/${path.basename(f.path)}`, f]),
+  );
+  // The chunk holding the overlay, found by a marker it renders, so the probe can tell whether it loaded.
+  const overlay = built.outputFiles.find((f) =>
+    f.text.includes('data-copy-editor-bar'),
+  );
+  const state = {
+    submitted: [],
+    statusCalls: 0,
+    chunkRequests: [],
+    overlayChunk: overlay ? `/${path.basename(overlay.path)}` : '',
+  };
+  const server = createServer((req, res) => {
+    const url = new URL(req.url ?? '/', 'http://x');
+    const send = (code, type, body) => {
+      res.writeHead(code, {
+        'content-type': type,
+        'cache-control': 'no-store',
+      });
+      res.end(body);
+    };
+    if (url.pathname === '/') {
+      return send(
+        200,
+        'text/html',
+        `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/fixture-client.css"><style>body{margin:0;font-family:system-ui}main{padding:16px}</style></head><body><div id="root"></div><script type="module" src="/fixture-client.js"></script></body></html>`,
+      );
+    }
+    const file = files.get(url.pathname);
+    if (file) {
+      if (file.path.endsWith('.js')) state.chunkRequests.push(url.pathname);
+      return send(
+        200,
+        file.path.endsWith('.css') ? 'text/css' : 'text/javascript',
+        file.contents,
+      );
+    }
+    if (url.pathname === '/api/copy-editor/rows') {
+      return closed
+        ? send(404, 'text/plain', '')
+        : send(200, 'application/json', JSON.stringify({ rows: ROWS }));
+    }
+    if (url.pathname === '/api/copy-editor/submit' && req.method === 'POST') {
+      let body = '';
+      req.on('data', (c) => (body += c));
+      req.on('end', () => {
+        state.submitted.push(JSON.parse(body));
+        send(
+          202,
+          'application/json',
+          JSON.stringify({ branch: 'copy-edit/fixture-1' }),
+        );
+      });
+      return;
+    }
+    if (url.pathname === '/api/copy-editor/status') {
+      state.statusCalls++;
+      // The workflow is stubbed: one running answer, then a pull request.
+      return send(
+        200,
+        'application/json',
+        JSON.stringify(
+          state.statusCalls < 2
+            ? { state: 'running' }
+            : { state: 'pr', prUrl: 'https://example.test/pull/1' },
+        ),
+      );
+    }
+    send(404, 'text/plain', '');
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address();
+  return {
+    base: `http://127.0.0.1:${port}`,
+    state,
+    close: () => server.close(),
+  };
+}
