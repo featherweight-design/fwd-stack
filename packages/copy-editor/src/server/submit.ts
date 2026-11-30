@@ -15,6 +15,22 @@ export function newBranch(): string {
   return `copy-edit/${Date.now().toString(36)}-${rand}`;
 }
 
+export type HandlerOptions = {
+  /** Timeout for a custom rate limiter hook. Default 5000. */
+  rateTimeoutMs?: number;
+  /** How long a status answer is reused per branch. Default 5000. */
+  statusTtlMs?: number;
+};
+
+const ATTEMPTS = 10;
+
+function maxBytesOf(host: CopyHost): number {
+  const v = host.maxBodyBytes;
+  return typeof v === 'number' && Number.isFinite(v) && v > 0
+    ? v
+    : DEFAULT_MAX_BYTES;
+}
+
 type Body = { ok: true; text: string } | { ok: false; status: 400 | 413 };
 
 /** Content-Length first, then a streamed read with a running byte count. */
@@ -31,6 +47,7 @@ export async function readBody(req: Request, max: number): Promise<Body> {
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
+      if (value.byteLength === 0) continue;
       total += value.byteLength;
       if (total > max) {
         await reader.cancel().catch(() => undefined);
@@ -79,18 +96,63 @@ function defaultLimiter(): Limiter {
   };
 }
 
-export function makeSubmit(host: CopyHost, fetchImpl?: typeof fetch) {
+/** Cheap per-editor cap on attempts of any outcome, checked before any host I/O. */
+function attemptLimiter() {
+  const seen = new Map<string, number[]>();
+  return (id: string): number | null => {
+    const now = Date.now();
+    const cutoff = now - RATE_SECONDS * 1000;
+    for (const [k, list] of seen) {
+      const fresh = list.filter((t) => t > cutoff);
+      if (fresh.length === 0) seen.delete(k);
+      else seen.set(k, fresh);
+    }
+    const list = seen.get(id) ?? [];
+    if (list.length >= ATTEMPTS) {
+      return Math.ceil((list[0]! + RATE_SECONDS * 1000 - now) / 1000);
+    }
+    list.push(now);
+    seen.set(id, list);
+    return null;
+  };
+}
+
+function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error('timeout')), ms);
+  });
+  return Promise.race([p, timeout]).finally(() => clearTimeout(timer));
+}
+
+export function makeSubmit(
+  host: CopyHost,
+  fetchImpl?: typeof fetch,
+  opts: HandlerOptions = {},
+) {
   const hook = host.hooks?.rateLimit;
+  const hookMs = opts.rateTimeoutMs ?? 5000;
   const limiter: Limiter = hook
-    ? { take: hook, release: () => undefined }
+    ? {
+        take: (id) => withTimeout(Promise.resolve(hook(id)), hookMs),
+        release: () => undefined,
+      }
     : defaultLimiter();
+  const attempt = attemptLimiter();
   return async (req: Request): Promise<Response> => {
     const editor = await gate(host, req);
     if (!editor) return notFound();
     if (req.method !== 'POST')
       return json({ error: 'method not allowed' }, 405);
 
-    const max = host.maxBodyBytes ?? DEFAULT_MAX_BYTES;
+    const tooMany = attempt(editor.id);
+    if (tooMany !== null) {
+      return json({ error: 'rate limited' }, 429, {
+        'retry-after': String(Math.max(1, tooMany)),
+      });
+    }
+
+    const max = maxBytesOf(host);
     const body = await readBody(req, max);
     if (!body.ok) {
       return json(
@@ -109,7 +171,13 @@ export function makeSubmit(host: CopyHost, fetchImpl?: typeof fetch) {
       report(host, 'copy-editor.submit', err);
       return json({ error: 'rows unavailable' }, 500);
     }
-    const checked = checkEdits(parsed.edits, rows, host.validate);
+    let checked;
+    try {
+      checked = checkEdits(parsed.edits, rows, host.validate);
+    } catch (err) {
+      report(host, 'copy-editor.validate', err);
+      return json({ error: 'validation unavailable' }, 500);
+    }
     if (!checked.ok) {
       return json(
         { error: 'rejected', key: checked.key, reasons: checked.reasons },

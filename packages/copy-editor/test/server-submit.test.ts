@@ -481,3 +481,152 @@ test('status returns error when the run lookup is not OK', async () => {
   );
   assert.deepEqual(await r.json(), { state: 'error' });
 });
+
+test('11th submit attempt in a window is 429 without calling listStrings', async () => {
+  let listed = 0;
+  const host = makeHost({
+    listStrings: async () => {
+      listed += 1;
+      return [];
+    },
+  });
+  const h = createHandlers(host, stubFetch().impl);
+  for (let i = 0; i < 10; i++) {
+    assert.equal(
+      (await h.submit(post({ edits: [{ ...edit, key: 'x' }] }))).status,
+      404,
+    );
+  }
+  assert.equal(listed, 10);
+  const r = await h.submit(post({ edits: [{ ...edit, key: 'x' }] }));
+  assert.equal(r.status, 429);
+  assert.ok(Number(r.headers.get('retry-after')) >= 1);
+  assert.equal(listed, 10);
+});
+
+for (const bad of [Number.NaN, Infinity, 0, -5]) {
+  test(`maxBodyBytes ${bad} falls back to the default`, async () => {
+    const h = createHandlers(makeHost({ maxBodyBytes: bad }), stubFetch().impl);
+    const r = await h.submit(post({ edits: [edit] }));
+    assert.equal(r.status, 202);
+    const big = await createHandlers(
+      makeHost({ maxBodyBytes: bad }),
+      stubFetch().impl,
+    ).submit(post({ edits: [{ ...edit, to: 'x'.repeat(300 * 1024) }] }));
+    assert.equal(big.status, 413);
+  });
+}
+
+test('zero-byte chunks do not stall or grow the body', async () => {
+  let n = 0;
+  const stream = new ReadableStream<Uint8Array>({
+    pull(c) {
+      n += 1;
+      if (n < 1000) c.enqueue(new Uint8Array(0));
+      else {
+        c.enqueue(new TextEncoder().encode(JSON.stringify({ edits: [edit] })));
+        c.close();
+      }
+    },
+  });
+  const req = new Request(url(), {
+    method: 'POST',
+    body: stream,
+    duplex: 'half',
+  } as RequestInit);
+  const r = await createHandlers(makeHost(), stubFetch().impl).submit(req);
+  assert.equal(r.status, 202);
+});
+
+test('submit 500 when validate throws, with no detail', async () => {
+  const tags: string[] = [];
+  const host = makeHost({
+    validate: () => {
+      throw new Error('rule engine exploded');
+    },
+    hooks: { report: (t) => void tags.push(t) },
+  });
+  const { impl, calls } = stubFetch();
+  const r = await createHandlers(host, impl).submit(post({ edits: [edit] }));
+  assert.equal(r.status, 500);
+  assert.ok(!(await r.text()).includes('exploded'));
+  assert.deepEqual(tags, ['copy-editor.validate']);
+  assert.equal(calls.length, 0);
+});
+
+test('a never-resolving rateLimit hook times out to 503', async () => {
+  const host = makeHost({
+    hooks: { rateLimit: () => new Promise<number | null>(() => undefined) },
+  });
+  const { impl, calls } = stubFetch();
+  const r = await createHandlers(host, impl, { rateTimeoutMs: 20 }).submit(
+    post({ edits: [edit] }),
+  );
+  assert.equal(r.status, 503);
+  assert.equal(calls.length, 0);
+});
+
+test('two status calls within the TTL make one set of GitHub calls', async () => {
+  const { impl, calls } = stubFetch(200, [
+    [{ html_url: 'https://github.example.test/pr/1' }],
+  ]);
+  const h = createHandlers(makeHost(), impl);
+  const q = () => new Request(url('/s?branch=copy-edit/abc-1'));
+  const a = await h.status(q());
+  const b = await h.status(q());
+  assert.deepEqual(await a.json(), await b.json());
+  assert.equal(calls.length, 1);
+});
+
+test('status calls again after the TTL', async () => {
+  const { impl, calls } = stubFetch(200, [[], { workflow_runs: [] }, [], {}]);
+  const h = createHandlers(makeHost(), impl, { statusTtlMs: 0 });
+  const q = () => new Request(url('/s?branch=copy-edit/abc-1'));
+  await h.status(q());
+  await h.status(q());
+  assert.equal(calls.length, 4);
+});
+
+test('a broken target fails closed with a report tag', async () => {
+  const tags: string[] = [];
+  const host = {
+    ...makeHost({ hooks: { report: (t) => void tags.push(t) } }),
+    target: undefined,
+  } as unknown as ReturnType<typeof makeHost>;
+  const { impl, calls } = stubFetch();
+  const h = createHandlers(host, impl);
+  const s = await h.submit(post({ edits: [edit] }));
+  assert.equal(s.status, 502);
+  const st = await h.status(new Request(url('/s?branch=copy-edit/abc-1')));
+  assert.deepEqual(await st.json(), { state: 'error' });
+  assert.deepEqual(tags, ['copy-editor.dispatch', 'copy-editor.status']);
+  assert.equal(calls.length, 0);
+});
+
+test('status error report has the HTTP code and not the credential', async () => {
+  const reports: string[] = [];
+  const host = makeHost({
+    hooks: { report: (_t, e) => void reports.push(String(e)) },
+  });
+  const r = await createHandlers(host, stubFetch(403).impl).status(
+    new Request(url('/s?branch=copy-edit/abc-1')),
+  );
+  assert.deepEqual(await r.json(), { state: 'error' });
+  assert.ok(reports[0]!.includes('403'));
+  assert.ok(!reports.join().includes(SECRET));
+});
+
+test('a status transport throw does not leak the credential', async () => {
+  const reports: string[] = [];
+  const failing = (async () => {
+    throw new Error(`boom ${SECRET}`);
+  }) as unknown as typeof fetch;
+  const host = makeHost({
+    hooks: { report: (_t, e) => void reports.push(String(e)) },
+  });
+  const r = await createHandlers(host, failing).status(
+    new Request(url('/s?branch=copy-edit/abc-1')),
+  );
+  assert.ok(!(await everything(r)).includes(SECRET));
+  assert.ok(!reports.join().includes(SECRET));
+});

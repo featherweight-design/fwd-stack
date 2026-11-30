@@ -19,6 +19,22 @@ export function hasToken(host: CopyHost): boolean {
   return typeof v === 'string' && v !== '';
 }
 
+/** Validated once per call, inside the caller's try, so a broken target fails closed. */
+function targetOf(host: CopyHost) {
+  const { repo, workflowFile, baseBranch } = host.target;
+  if (
+    typeof repo !== 'string' ||
+    !/^[^/\s]+\/[^/\s]+$/.test(repo) ||
+    typeof workflowFile !== 'string' ||
+    workflowFile === '' ||
+    typeof baseBranch !== 'string' ||
+    baseBranch === ''
+  ) {
+    throw new Error('bad target');
+  }
+  return { repo, workflowFile, baseBranch, owner: repo.split('/')[0]! };
+}
+
 function call(
   host: CopyHost,
   fetchImpl: Fetch,
@@ -50,8 +66,8 @@ export async function dispatchWorkflow(
   fetchImpl: Fetch = fetch,
 ): Promise<{ ok: true } | { ok: false; status: number }> {
   if (inputs.edits.length > MAX_INPUT_CHARS) return { ok: false, status: 413 };
-  const { repo, workflowFile, baseBranch } = host.target;
   try {
+    const { repo, workflowFile, baseBranch } = targetOf(host);
     const res = await call(
       host,
       fetchImpl,
@@ -83,9 +99,8 @@ export async function findStatus(
   branch: string,
   fetchImpl: Fetch = fetch,
 ): Promise<Status> {
-  const { repo, workflowFile } = host.target;
-  const owner = repo.split('/')[0] ?? '';
   try {
+    const { repo, workflowFile, owner } = targetOf(host);
     const prRes = await call(
       host,
       fetchImpl,

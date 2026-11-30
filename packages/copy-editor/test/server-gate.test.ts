@@ -119,3 +119,37 @@ test('status and submit are gated too', async () => {
   await expect404(h.status(get()));
   await expect404(h.submit(new Request(url(), { method: 'POST', body: '{}' })));
 });
+
+const sub = () => new Request(url(), { method: 'POST', body: '{}' });
+const st = () => new Request(url('/s?branch=copy-edit/abc-1'));
+
+test('isEditor null and throwing are 404 on status and submit', async () => {
+  for (const isEditor of [
+    async () => null,
+    async () => {
+      throw new Error('x');
+    },
+  ]) {
+    const h = createHandlers(makeHost({ isEditor }));
+    await expect404(h.status(st()));
+    await expect404(h.submit(sub()));
+  }
+});
+
+test('an empty or non-string editor id is 404', async () => {
+  for (const bad of ['', 7, null, undefined]) {
+    const h = createHandlers(
+      makeHost({ isEditor: async () => ({ id: bad }) as never }),
+    );
+    await expect404(h.rows(get()));
+    await expect404(h.status(st()));
+    await expect404(h.submit(sub()));
+  }
+});
+
+test('empty stagingHosts is 404', async () => {
+  const h = createHandlers(makeHost({ stagingHosts: [] }));
+  await expect404(h.rows(get()));
+  await expect404(h.status(st()));
+  await expect404(h.submit(sub()));
+});
