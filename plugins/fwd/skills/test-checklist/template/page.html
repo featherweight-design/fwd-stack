@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>/*TITLE*/</title>
+    <!-- fwd test-checklist page. contract: 0.2.99. capabilities: db, downloads. -->
+    <style>
+      /*CSS*/
+    </style>
+  </head>
+  <body>
+    <header class="head">
+      <h1 id="title">Checklist</h1>
+      <!-- The script writes a percentage to aria-valuenow (and aria-valuetext); the visible legend carries the count. -->
+      <div class="prog">
+        <div
+          id="bar"
+          class="bar"
+          role="progressbar"
+          aria-label="Progress"
+          aria-valuemin="0"
+          aria-valuemax="100"
+          aria-valuenow="0"
+        >
+          <div id="fill" class="fill"></div>
+        </div>
+        <span id="legend" class="legend" aria-live="polite">0 of 0 done</span>
+      </div>
+      <nav id="nav" class="nav" aria-label="Sections"></nav>
+      <p id="notice" class="notice" role="status" hidden></p>
+    </header>
+    <main id="main">
+      <section id="before" class="before"></section>
+    </main>
+    <script type="application/json" id="list">
+      /*LIST_JSON*/
+    </script>
+    <script>
+      /*SCRIPT*/
+    </script>
+  </body>
+</html>
