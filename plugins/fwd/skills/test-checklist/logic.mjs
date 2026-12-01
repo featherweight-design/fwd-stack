@@ -140,13 +140,17 @@ function fieldsFor(kind, value, now) {
     if (typeof value !== 'string') return { error: 'the PR link must be text' };
     const link = value.trim();
     // Only an https:// link with a host and no whitespace: http:, javascript: and data: are refused.
-    if (!/^https:\/\/[^\s/?#]+\S*$/i.test(link))
+    if (!isPrLink(link))
       return { error: 'the PR link must start with https://' };
     if (!isText(now)) return { error: 'a timestamp is required' };
     return { fields: { fixed: { pr: link, at: now } } };
   }
   return { error: `unknown patch kind ${String(kind)}` };
 }
+
+// An https:// link with a host and no whitespace: http:, javascript: and data: are refused.
+export const isPrLink = (v) =>
+  typeof v === 'string' && /^https:\/\/[^\s/?#]+\S*$/i.test(v);
 
 // `{ fixed: { pr, at } }`, or `{ error }`.
 export function fixedPatch(pr, now) {
@@ -235,7 +239,7 @@ const oneLine = (s) =>
 // Text from the list or the tester goes into the export on one line with inline Markdown and
 // HTML made inert: each of \ ` * _ [ ] ( ) < > # | & ~ @ is backslash-escaped, and so is the colon
 // of `://` and the dot of `www.`, so no link, autolink, tag, entity or emphasis survives.
-const esc = (s) =>
+export const esc = (s) =>
   oneLine(s)
     .replace(/[\\`*_[\]()<>#|&~@]/g, '\\$&')
     .replace(/:(?=\/\/)/g, '\\:')
@@ -259,12 +263,13 @@ function fenced(notes) {
   return [fence, ...text.split('\n'), fence].map((l) => `  ${l}`);
 }
 
-const GROUPS = [
+export const GROUPS = [
   ['bug', 'Bugs'],
   ['copy', 'Copy'],
   ['idea', 'Ideas'],
   ['question', 'Questions'],
 ];
+export const UNTYPED_HEADING = 'Issues without a type';
 
 // Markdown for a run: a header, then issues grouped by type in a fixed order (an issue with no
 // type last), then skipped items. Every line carries the item id. `run` may be null.
@@ -311,7 +316,7 @@ export function exportMarkdown(list, results, run) {
       issues.filter((e) => e.doc.type === type),
     );
   section(
-    'Issues without a type',
+    UNTYPED_HEADING,
     issues.filter((e) => e.doc.type === null),
   );
   section(
@@ -329,10 +334,20 @@ export function exportMarkdown(list, results, run) {
 // (`Date.parse`, so `...:00Z` and `...:00.500Z` order correctly); an invalid date sorts oldest,
 // and a tie goes to the later array position. With `list`, ids that are not in it are dropped.
 export function carryOver(priorResults, list) {
-  if (!Array.isArray(priorResults)) return [];
   const inList = isObj(list) ? new Set(allItems(list).map((i) => i.id)) : null;
+  return latestResults(priorResults)
+    .filter((d) => d.result === 'issue' && (!inList || inList.has(d.itemId)))
+    .map((d) => d.itemId);
+}
+
+// The deciding result doc for each item id, from result docs of any runs (any order), each
+// normalized. A skipped doc is ignored; of the rest the latest by `updatedAt` wins (the ordering
+// carryOver documents above), so a later pass or cleared doc replaces an earlier issue. Order is
+// the first sighting of each item id. Not an array, or a doc without an itemId: ignored.
+export function latestResults(results) {
+  if (!Array.isArray(results)) return [];
   const latest = new Map();
-  for (const raw of priorResults) {
+  for (const raw of results) {
     const doc = normalizeResult(raw);
     if (!doc || typeof doc.itemId !== 'string' || doc.result === 'skip')
       continue;
@@ -340,12 +355,9 @@ export function carryOver(priorResults, list) {
       typeof doc.updatedAt === 'string' ? Date.parse(doc.updatedAt) : NaN;
     const at = Number.isNaN(ms) ? -Infinity : ms;
     const cur = latest.get(doc.itemId);
-    if (!cur || at >= cur.at)
-      latest.set(doc.itemId, { at, result: doc.result });
+    if (!cur || at >= cur.at) latest.set(doc.itemId, { at, doc });
   }
-  return [...latest]
-    .filter(([id, v]) => v.result === 'issue' && (!inList || inList.has(id)))
-    .map(([id]) => id);
+  return [...latest.values()].map((v) => v.doc);
 }
 
 // The field-level patch for one kind of change: only the fields that kind owns, plus
