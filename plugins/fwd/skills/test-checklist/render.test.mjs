@@ -230,7 +230,14 @@ class N {
   focus() {
     doc.activeElement = this;
   }
+  select() {
+    this.selected = true;
+  }
+  scrollIntoView() {
+    scrolled.push(this);
+  }
 }
+const scrolled = [];
 const fire = (n, type) => (n.on[type] ?? []).forEach((f) => f({ target: n }));
 const find = (root, p, out = []) => {
   if (p(root)) out.push(root);
@@ -250,6 +257,10 @@ async function boot({
   runId = '',
   seed = [],
   hold = null,
+  dl = null,
+  nav = {},
+  stored = {},
+  storageThrows = false,
 } = {}) {
   const ids = {};
   for (const id of [
@@ -263,6 +274,9 @@ async function boot({
     'before',
     'main',
     'run',
+    'tools',
+    'quick',
+    'queue',
   ])
     ids[id] = new N('div');
   ids.list.textContent = JSON.stringify(list);
@@ -274,11 +288,16 @@ async function boot({
   const timers = [];
   let now = 0;
   let seq = 0;
-  const store = runId ? { 'checklist.run': runId } : {};
+  const store = runId ? { 'checklist.run': runId, ...stored } : { ...stored };
   const docs = new Map(seed.map(([k, v]) => [k, { ...v }]));
   const reloads = [];
   const writes = [];
   const queries = [];
+  const winOn = {};
+  const active = {};
+  const overlap = [];
+  const navigator = { onLine: true, ...nav };
+  scrolled.length = 0;
   const t = { next: null, err: null, subs: 0 };
   // plan: one entry per update/set call, in order: { wait: Promise, error } or nothing.
   const step = async () => {
@@ -301,8 +320,13 @@ async function boot({
       },
       set: async (data) => {
         writes.push({ op: 'set', path, data });
-        await step();
-        docs.set(path, { ...data });
+        if ((active[path] = (active[path] || 0) + 1) > 1) overlap.push(path);
+        try {
+          await step();
+          docs.set(path, { ...data });
+        } finally {
+          active[path] -= 1;
+        }
       },
     }),
     // A query: where / orderBy / limit build it up; `hold` stalls a where query (the retest read).
@@ -342,15 +366,25 @@ async function boot({
   };
   const ctx = vm.createContext({
     document: doc,
+    navigator,
     window: {
-      addEventListener() {},
+      addEventListener: (t, f) => (winOn[t] ??= []).push(f),
       location: { reload: () => reloads.push(1) },
     },
     localStorage: {
-      getItem: (k) => store[k] ?? null,
-      setItem: (k, v) => (store[k] = v),
+      getItem: (k) => {
+        if (storageThrows) throw new Error('blocked');
+        return store[k] ?? null;
+      },
+      setItem: (k, v) => {
+        if (storageThrows) throw new Error('blocked');
+        store[k] = v;
+      },
     },
-    claude: { use: async (n) => (n === 'db' && !dbNull ? db : null) },
+    claude: {
+      use: async (n) =>
+        n === 'db' && !dbNull ? db : n === 'downloads' ? dl : null,
+    },
     setTimeout: (f, ms) => (timers.push({ id: ++seq, f, at: now + ms }), seq),
     clearTimeout: (id) => {
       const i = timers.findIndex((x) => x.id === id);
@@ -370,15 +404,18 @@ async function boot({
     api: ctx.__api,
     reloads,
     queries,
+    nav: navigator,
+    overlap,
+    win: (type) => (winOn[type] ?? []).forEach((f) => f()),
     runId: () => store['checklist.run'],
     ids,
     docs,
     writes,
     t,
     path: (item) => `results/${store['checklist.run']}:${item}`,
-    emit: (fromCache = false) =>
+    emit: (fromCache = false, hasPendingWrites = false) =>
       t.next({
-        metadata: { fromCache },
+        metadata: { fromCache, hasPendingWrites },
         docs: [...docs]
           .filter(
             ([p, d]) =>
@@ -1178,4 +1215,334 @@ test('the runs list is a bounded, newest-first query', async () => {
   assert.equal(from.children.length, 51); // 50 runs and "No retest"
   assert.ok(optionValues(from).includes('r-2026-54'));
   assert.ok(!optionValues(from).includes('r-2026-4'));
+});
+
+// ---- filters, blocked items, queue, summary, export ----
+const bt = (h, label) =>
+  [h.ids.quick, h.ids.tools]
+    .flatMap((r) =>
+      find(r, (n) => n.tag === 'button' && n.attrs['aria-label'] === label),
+    )
+    .at(0);
+const cardOf = (h, item) =>
+  find(h.ids.main, (n) => n.tag === 'article' && n.id === 'item-' + item)[0];
+const sumWrites = (h) =>
+  h.writes.filter((w) => w.path === 'summary/' + h.runId());
+const NEXT = 'Go to the next item to do';
+const ISSUES = 'Show issues only';
+
+test('next undone scrolls to and focuses the item', async () => {
+  const h = await boot();
+  click(h, 'open-home', 'pass');
+  await settle();
+  bt(h, NEXT).on.click[0]();
+  assert.equal(scrolled.at(-1), cardOf(h, 'write-note'));
+  assert.equal(doc.activeElement, cardOf(h, 'write-note'));
+});
+
+test('next undone says so when nothing is left', async () => {
+  const h = await boot({
+    stored: { 'checklist.view': JSON.stringify({ issuesOnly: true }) },
+  });
+  bt(h, NEXT).on.click[0]();
+  assert.equal(scrolled.length, 0);
+  assert.match(h.ids.tools.textContent, /Nothing left to do/);
+});
+
+test('blocked item control is disabled and names its required ids', async () => {
+  const h = await boot();
+  const b = h.btn('write-note', 'pass');
+  assert.equal(b.disabled, true);
+  assert.equal(b.attrs['aria-disabled'], 'true');
+  assert.match(cardOf(h, 'write-note').textContent, /Needs open-home first/);
+  assert.match(cardOf(h, 'write-note').className, /is-blocked/);
+  b.on.click[0]();
+  await settle();
+  assert.equal(h.writes.length, 0);
+  assert.match(h.stamp('write-note').textContent, /^Not saved/);
+  click(h, 'open-home', 'pass');
+  await settle();
+  assert.equal(h.btn('write-note', 'pass').disabled, false);
+  assert.doesNotMatch(cardOf(h, 'write-note').textContent, /Needs/);
+});
+
+test('a blocked item that already has a result can still be cleared', async () => {
+  const h = await boot();
+  h.remote('write-note', { result: 'pass' });
+  assert.equal(h.btn('write-note', 'pass').disabled, false);
+});
+
+test('issues only hides the other items and the empty sections', async () => {
+  const h = await boot();
+  h.remote('open-home', { result: 'issue' });
+  bt(h, ISSUES).on.click[0]();
+  assert.equal(cardOf(h, 'open-home').hidden, false);
+  assert.equal(cardOf(h, 'write-note').hidden, true);
+  assert.equal(bt(h, ISSUES).attrs['aria-pressed'], 'true');
+  const secs = find(h.ids.main, (n) => n.tag === 'section');
+  assert.equal(secs[0].hidden, false);
+  assert.equal(secs[1].hidden, true);
+  assert.equal(h.writes.length, 0);
+});
+
+test('filter state survives storage throwing', async () => {
+  const h = await boot({ storageThrows: true });
+  bt(h, ISSUES).on.click[0]();
+  assert.equal(cardOf(h, 'write-note').hidden, true);
+  const phone = find(h.ids.tools, (n) => n.tag === 'select')[0];
+  phone.value = 'phone';
+  fire(phone, 'change');
+  assert.equal(cardOf(h, 'open-home').hidden, true);
+});
+
+test('a saved view is restored, and a saved value outside the list is kept', async () => {
+  const h = await boot({
+    stored: {
+      'checklist.view': JSON.stringify({ device: 'tablet', issuesOnly: true }),
+    },
+  });
+  const dev = find(h.ids.tools, (n) => n.tag === 'select')[0];
+  assert.equal(dev.value, 'tablet');
+  assert.ok(optionValues(dev).includes('tablet'));
+  assert.equal(bt(h, ISSUES).attrs['aria-pressed'], 'true');
+  assert.equal(cardOf(h, 'write-note').hidden, true);
+});
+
+test('filter choices are stored for the next visit', async () => {
+  const h = await boot();
+  bt(h, ISSUES).on.click[0]();
+  const h2 = await boot({
+    stored: { 'checklist.view': JSON.stringify({ issuesOnly: true }) },
+  });
+  assert.equal(bt(h2, ISSUES).attrs['aria-pressed'], 'true');
+});
+
+test('queue shows Offline with the pending count', async () => {
+  const g = gate();
+  const h = await boot({
+    seed: [[`results/${RUN}:open-home`, { runId: RUN, itemId: 'open-home' }]],
+    runId: RUN,
+    plan: [{ wait: g.wait }],
+  });
+  assert.equal(h.ids.queue.textContent, 'Saved');
+  h.nav.onLine = false;
+  h.win('offline');
+  click(h, 'open-home', 'pass');
+  await settle();
+  assert.equal(h.ids.queue.textContent, 'Offline, 1 waiting');
+  assert.equal(h.ids.queue.hidden, false);
+  h.nav.onLine = true;
+  h.win('online');
+  g.go();
+  await settle();
+  assert.equal(h.ids.queue.textContent, 'Saved');
+});
+
+test('queue says Saving while a snapshot still holds local writes', async () => {
+  const h = await boot();
+  h.emit(false, true);
+  assert.equal(h.ids.queue.textContent, 'Saving 1');
+  h.emit(false, false);
+  assert.equal(h.ids.queue.textContent, 'Saved');
+});
+
+test('summary is not rewritten when unchanged', async () => {
+  const h = await boot();
+  h.emit();
+  await settle();
+  assert.equal(sumWrites(h).length, 0);
+  click(h, 'open-home', 'pass');
+  await settle();
+  assert.equal(sumWrites(h).length, 1);
+  assert.equal(sumWrites(h)[0].op, 'set');
+  assert.equal(sumWrites(h)[0].data.counts.start.pass, 1);
+  h.emit();
+  h.emit();
+  await settle();
+  assert.equal(sumWrites(h).length, 1);
+});
+
+test('a summary the db already holds is not written again', async () => {
+  const h = await boot({ runId: RUN });
+  h.remote('open-home', { result: 'pass' });
+  await settle();
+  const first = sumWrites(h)[0].data;
+  const h2 = await boot({
+    runId: RUN,
+    seed: [
+      [
+        `results/${RUN}:open-home`,
+        { runId: RUN, itemId: 'open-home', result: 'pass' },
+      ],
+      ['summary/' + RUN, first],
+    ],
+  });
+  h2.emit();
+  await settle();
+  assert.equal(sumWrites(h2).length, 0);
+});
+
+test('summary writes are serialised', async () => {
+  const g = gate();
+  const h = await boot({
+    runId: RUN,
+    seed: [[`results/${RUN}:open-home`, { runId: RUN, itemId: 'open-home' }]],
+    plan: [null, { wait: g.wait }],
+  });
+  h.emit();
+  click(h, 'open-home', 'pass');
+  await settle();
+  assert.equal(sumWrites(h).length, 1); // started, held
+  h.remote('open-settings', { result: 'pass' }); // a change arrives meanwhile
+  await settle();
+  assert.equal(sumWrites(h).length, 1);
+  g.go();
+  await settle();
+  assert.equal(sumWrites(h).length, 2);
+  assert.deepEqual(h.overlap, []);
+  assert.equal(sumWrites(h)[1].data.counts.settings.pass, 1);
+});
+
+test('a snapshot arriving mid-write does not change what the summary says', async () => {
+  const g = gate();
+  const h = await boot({
+    runId: RUN,
+    seed: [
+      [
+        `results/${RUN}:open-home`,
+        { runId: RUN, itemId: 'open-home', result: null },
+      ],
+    ],
+    plan: [{ wait: g.wait }],
+  });
+  h.emit();
+  click(h, 'open-home', 'pass');
+  await settle();
+  h.emit(); // the doc still says null: this write is not in the snapshot yet
+  assert.equal(h.btn('open-home', 'pass').attrs['aria-pressed'], 'true');
+  assert.equal(sumWrites(h).length, 0);
+  g.go();
+  await settle();
+  assert.equal(sumWrites(h).length, 1);
+  assert.equal(sumWrites(h)[0].data.counts.start.pass, 1);
+});
+
+test('a summary that cannot be saved says so and is not retried in a loop', async () => {
+  const h = await boot({
+    runId: RUN,
+    seed: [[`results/${RUN}:open-home`, { runId: RUN, itemId: 'open-home' }]],
+    plan: [null, { error: { code: 'resource_exhausted' } }],
+  });
+  h.emit();
+  click(h, 'open-home', 'pass');
+  await settle();
+  assert.match(h.ids.tools.textContent, /Summary not saved: storage limit/);
+  assert.equal(sumWrites(h).length, 1);
+  h.emit();
+  await settle();
+  assert.equal(sumWrites(h).length, 1);
+  h.win('online');
+  await settle();
+  assert.equal(sumWrites(h).length, 2);
+});
+
+const DL = 'Download the export as a file';
+test('download hidden when downloads is null', async () => {
+  const h = await boot();
+  assert.equal(bt(h, DL).hidden, true);
+  const h2 = await boot({ dl: { save: async () => ({ status: 'saved' }) } });
+  assert.equal(bt(h2, DL).hidden, false);
+});
+
+test('download is called from the click with the run file name', async () => {
+  const calls = [];
+  const h = await boot({
+    runId: RUN,
+    dl: {
+      save: async (r) => {
+        calls.push(r);
+        return { status: 'saved' };
+      },
+    },
+  });
+  bt(h, DL).on.click[0]();
+  assert.equal(calls.length, 1); // before any await
+  assert.equal(calls[0].filename, `${RUN}.md`);
+  assert.match(calls[0].data, /^# /);
+  await settle();
+  assert.match(h.ids.tools.textContent, /Saved/);
+});
+
+test('declined download does not retry', async () => {
+  const calls = [];
+  const h = await boot({
+    dl: {
+      save: async (r) => {
+        calls.push(r);
+        throw { code: 'declined' };
+      },
+    },
+  });
+  bt(h, DL).on.click[0]();
+  await settle();
+  await h.advance(10000);
+  assert.equal(calls.length, 1);
+  assert.doesNotMatch(h.ids.tools.textContent, /could not|Saved|Wait/);
+  assert.equal(bt(h, DL).hidden, false);
+  bt(h, DL).on.click[0](); // the tester asks again: that is a new request
+  await settle();
+  assert.equal(calls.length, 2);
+});
+
+test('a download the host cannot save hides the button and says so', async () => {
+  const h = await boot({
+    dl: {
+      save: async () => {
+        throw { code: 'host_unavailable' };
+      },
+    },
+  });
+  bt(h, DL).on.click[0]();
+  await settle();
+  assert.equal(bt(h, DL).hidden, true);
+  assert.match(h.ids.tools.textContent, /could not be saved/);
+});
+
+test('copy uses the clipboard, then falls back to selecting the text', async () => {
+  let got = '';
+  const h = await boot({
+    nav: {
+      clipboard: {
+        writeText: async (d) => {
+          got = d;
+        },
+      },
+    },
+  });
+  const copy = bt(h, 'Copy the export as Markdown');
+  copy.on.click[0]();
+  await settle();
+  assert.match(got, /^# /);
+  assert.match(h.ids.tools.textContent, /Copied/);
+  const h2 = await boot();
+  doc.execCommand = () => true;
+  bt(h2, 'Copy the export as Markdown').on.click[0]();
+  await settle();
+  const box = find(h2.ids.tools, (n) => n.tag === 'textarea')[0];
+  assert.equal(box.selected, true);
+  assert.match(h2.ids.tools.textContent, /Copied/);
+  doc.execCommand = () => false;
+  bt(h2, 'Copy the export as Markdown').on.click[0]();
+  await settle();
+  assert.match(box.className, /shown/);
+  assert.match(h2.ids.tools.textContent, /Copy it yourself/);
+});
+
+test('every control in the header and tools has an accessible name', async () => {
+  const h = await boot({ dl: { save: async () => ({ status: 'saved' }) } });
+  const ctl = [h.ids.quick, h.ids.tools].flatMap((r) =>
+    find(r, (n) => ['button', 'select', 'textarea'].includes(n.tag)),
+  );
+  assert.ok(ctl.length >= 6);
+  for (const n of ctl) assert.ok(n.attrs['aria-label'] || n.textContent, n.tag);
 });

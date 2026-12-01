@@ -147,7 +147,7 @@ main {
 .before,
 .sec {
   margin-bottom: 24px;
-  scroll-margin-top: 150px;
+  scroll-margin-top: 200px;
 }
 .before {
   padding: 12px 16px;
@@ -187,7 +187,7 @@ h2 {
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 12px;
-  scroll-margin-top: 150px;
+  scroll-margin-top: 200px;
 }
 .item.is-pass {
   border-color: var(--pass);
@@ -346,6 +346,68 @@ textarea {
 .types .segb {
   min-width: 0;
   padding: 0 4px;
+}
+
+.quick {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin-top: 6px;
+}
+.quick-btns {
+  display: contents;
+}
+.quick .btn {
+  margin: 0;
+}
+.queue {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 600;
+}
+.queue.bad {
+  color: var(--issue);
+}
+.btn[aria-pressed='true'] {
+  background: var(--skip-bg);
+  border: 2px solid var(--text);
+}
+.btn[aria-pressed='true']::before {
+  content: '\2713\00a0';
+}
+.tools {
+  margin: 0 0 16px;
+  padding: 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.tools label {
+  display: block;
+  margin: 8px 0;
+}
+.item.is-blocked {
+  background: var(--bg);
+  border-style: dashed;
+  color: var(--muted);
+}
+.needs {
+  margin: 6px 0 0;
+  color: var(--muted);
+  font-weight: 600;
+}
+.copybox {
+  position: absolute;
+  left: -9999px;
+  width: 1px;
+  height: 1px;
+}
+.copybox.shown {
+  position: static;
+  width: 100%;
+  height: 120px;
 }
 
 @media (prefers-reduced-motion: reduce) {
