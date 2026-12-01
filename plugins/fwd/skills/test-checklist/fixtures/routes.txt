@@ -1,0 +1,6 @@
+# invented routes
+/
+/notes
+/notes/[id]
+/settings
+/settings/delete-account

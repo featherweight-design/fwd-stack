@@ -33,5 +33,20 @@
       "hex": ["src/components"],
       "hexFails": false
     }
+  },
+  "testChecklist": {
+    "environments": [
+      { "label": "staging", "baseUrl": "https://staging.example.test" },
+      { "label": "production", "baseUrl": "https://app.example.test" }
+    ],
+    "vocabulary": {
+      "accounts": ["fresh account", "seeded account"],
+      "preconditions": ["has one saved note"]
+    },
+    "switches": ["sharing"],
+    "hardware": [],
+    "destructive": ["Delete account"],
+    "copyGlobs": ["src/copy/*.ts"],
+    "routes": { "glob": "src/app/**/page.tsx" }
   }
 }
