@@ -249,6 +249,7 @@ async function boot({
   onGet = null,
   runId = '',
   seed = [],
+  hold = null,
 } = {}) {
   const ids = {};
   for (const id of [
@@ -277,6 +278,7 @@ async function boot({
   const docs = new Map(seed.map(([k, v]) => [k, { ...v }]));
   const reloads = [];
   const writes = [];
+  const queries = [];
   const t = { next: null, err: null, subs: 0 };
   // plan: one entry per update/set call, in order: { wait: Promise, error } or nothing.
   const step = async () => {
@@ -303,21 +305,39 @@ async function boot({
         docs.set(path, { ...data });
       },
     }),
+    // A query: where / orderBy / limit build it up; `hold` stalls a where query (the retest read).
     collection: (name) => {
-      const rows = (f, v) =>
-        [...docs]
-          .filter(([p, d]) => p.startsWith(name + '/') && (!f || d[f] === v))
-          .map(([p, d]) => ({ id: p.slice(name.length + 1), data: () => d }));
-      return {
-        get: async () => ({ docs: rows() }),
-        where: (f, _op, v) => ({
-          get: async () => ({ docs: rows(f, v) }),
-          onSnapshot: (n, e) => (
-            (t.subs += 1),
-            Object.assign(t, { next: n, err: e })
-          ),
-        }),
-      };
+      const q = (spec) => ({
+        where: (f, _op, v) => q({ ...spec, f, v }),
+        orderBy: (f, dir) => q({ ...spec, order: [f, dir] }),
+        limit: (n) => q({ ...spec, lim: n }),
+        get: async () => {
+          queries.push({ name, ...spec });
+          if (spec.f && hold) await hold;
+          let r = [...docs].filter(
+            ([p, d]) =>
+              p.startsWith(name + '/') && (!spec.f || d[spec.f] === spec.v),
+          );
+          if (spec.order) {
+            const [f, dir] = spec.order;
+            r.sort(([, x], [, y]) =>
+              dir === 'desc' ? (x[f] < y[f] ? 1 : -1) : x[f] < y[f] ? -1 : 1,
+            );
+          }
+          if (spec.lim) r = r.slice(0, spec.lim);
+          return {
+            docs: r.map(([pth, d]) => ({
+              id: pth.slice(name.length + 1),
+              data: () => d,
+            })),
+          };
+        },
+        onSnapshot: (n, e) => (
+          (t.subs += 1),
+          Object.assign(t, { next: n, err: e })
+        ),
+      });
+      return q({});
     },
   };
   const ctx = vm.createContext({
@@ -349,8 +369,8 @@ async function boot({
   const h = {
     api: ctx.__api,
     reloads,
+    queries,
     runId: () => store['checklist.run'],
-    stored: () => store['checklist.run'],
     ids,
     docs,
     writes,
@@ -397,6 +417,7 @@ async function boot({
       h.emit();
     },
   };
+  await settle(); // the run record loads asynchronously
   return h;
 }
 
@@ -846,7 +867,7 @@ test('a fresh load lists unfinished runs to resume, and resuming reloads', async
   assert.ok(!byText(h, 'Resume r-20261001-1000-bbbb'));
   byText(h, 'Resume ' + PRIOR + ' (Sam)').on.click[0]();
   assert.equal(h.reloads.length, 1);
-  assert.equal(h.stored(), PRIOR);
+  assert.equal(h.runId(), PRIOR);
 });
 
 test('a stored run id does not offer other runs to resume', async () => {
@@ -887,8 +908,16 @@ test('a type that cannot be saved goes back to the confirmed state', async () =>
   assert.match(h.stamp('open-home').textContent, /^Not saved/);
 });
 
+// A list with a second environment, so a select has more than one real option.
+const twoEnvs = () => {
+  const l = base();
+  l.sections[0].items[0].where.production = '/';
+  return l;
+};
+const optionValues = (sel) => sel.children.map((o) => o.value);
+
 test('environment change writes env only', async () => {
-  const h = await boot();
+  const h = await boot({ list: twoEnvs() });
   h.remote('open-home', { result: null, env: 'staging' });
   const sel = envSel(h, 'open-home');
   assert.equal(sel.value, 'staging');
@@ -959,11 +988,14 @@ test('mark fixed rejects a non-https link and keeps what was typed', async () =>
     h.writes.map((w) => [w.path, Object.keys(w.data).sort()]),
     [[`results/${PRIOR}:open-home`, ['fixed', 'updatedAt']]],
   );
-  assert.equal(
-    h.docs.get(`results/${PRIOR}:open-home`).fixed.pr,
-    'https://example.test/pr/1',
+  const stored = h.docs.get(`results/${PRIOR}:open-home`).fixed;
+  assert.deepEqual(Object.keys(stored).sort(), ['at', 'pr']);
+  assert.equal(stored.pr, 'https://example.test/pr/1');
+  assert.match(stored.at, /^\d{4}-\d{2}-\d{2}T/);
+  assert.match(
+    h.ids.main.textContent,
+    /Marked fixed: https:\/\/example.test\/pr\/1/,
   );
-  assert.match(h.ids.main.textContent, /Marked fixed: https:\/\/example.test/);
 });
 
 test('a mark fixed write that fails says so', async () => {
@@ -987,4 +1019,163 @@ test('a revoked db disables the type and environment controls', async () => {
   await settle();
   assert.equal(envSel(h, 'open-settings').disabled, true);
   assert.equal(typeBtn(h, 'open-settings', 'bug').disabled, true);
+});
+
+test('an env picked on an item with no result is kept after a snapshot', async () => {
+  const h = await boot({ list: twoEnvs() });
+  const sel = envSel(h, 'open-home');
+  sel.value = 'production';
+  fire(sel, 'change');
+  await settle();
+  h.emit();
+  assert.equal(sel.value, 'production');
+  assert.equal(h.docs.get(h.path('open-home')).result, null);
+});
+
+test('a saved env outside the list is added as an option, not blanked', async () => {
+  const h = await boot();
+  h.remote('open-home', { result: null, env: 'qa' });
+  const sel = envSel(h, 'open-home');
+  assert.equal(sel.value, 'qa');
+  assert.ok(optionValues(sel).includes('qa'));
+  assert.ok(optionValues(sel).includes('staging'));
+});
+
+test('an item with no where still gets an environment select', async () => {
+  const l = base();
+  delete l.sections[0].items[1].where;
+  const h = await boot({ list: l });
+  assert.deepEqual(optionValues(envSel(h, 'write-note')), ['staging']);
+});
+
+test('toggling a retested result on then off sends retestOf on the set, not the clear', async () => {
+  const g = gate();
+  const h = await boot({
+    runId: RUN,
+    seed: retestSeed(),
+    plan: [{ wait: g.wait }],
+  });
+  click(h, 'open-home', 'pass');
+  click(h, 'open-home', 'pass');
+  await settle();
+  g.go();
+  await settle();
+  // The doc did not exist: update, then set (both with retestOf), then the clear as an update.
+  assert.deepEqual(
+    h.writes.map((w) => w.op),
+    ['update', 'set', 'update'],
+  );
+  assert.equal(h.writes[0].data.retestOf, PRIOR);
+  assert.equal(h.writes[1].data.retestOf, PRIOR);
+  assert.equal(h.writes[2].data.result, null);
+  assert.equal('retestOf' in h.writes[2].data, false);
+});
+
+test('notes and env writes on a retested item carry no retestOf', async () => {
+  const h = await boot({ runId: RUN, seed: retestSeed(), list: twoEnvs() });
+  const sel = envSel(h, 'open-home');
+  sel.value = 'production';
+  fire(sel, 'change');
+  await settle();
+  assert.equal('retestOf' in h.writes[0].data, false);
+});
+
+test('a result clicked before the earlier run loads is held, then sent with retestOf', async () => {
+  const g = gate();
+  const h = await boot({ runId: RUN, seed: retestSeed(), hold: g.wait });
+  click(h, 'open-home', 'pass');
+  await settle();
+  assert.equal(h.writes.length, 0);
+  g.go();
+  await settle();
+  assert.equal(h.writes[0].data.retestOf, PRIOR);
+});
+
+test('mark fixed is disabled once saving is turned off, and refuses at click', async () => {
+  const h = await boot({
+    runId: RUN,
+    seed: retestSeed(),
+    failWith: { code: 'revoked' },
+  });
+  click(h, 'open-home', 'pass');
+  await settle();
+  assert.equal(named(h, 'Mark fixed: ' + home).disabled, true);
+  assert.equal(named(h, 'Save PR link for ' + home).disabled, true);
+  const link = find(h.ids.main, (n) => n.tag === 'input')[0];
+  link.value = 'https://example.test/pr/3';
+  named(h, 'Save PR link for ' + home).on.click[0]();
+  await settle();
+  assert.ok(h.writes.every((w) => !w.path.includes(PRIOR)));
+  assert.match(h.ids.main.textContent, /Not saved: this page is read-only/);
+});
+
+test('a second mark fixed on the same doc waits for the first', async () => {
+  const g = gate();
+  const h = await boot({
+    runId: RUN,
+    seed: retestSeed(),
+    plan: [{ wait: g.wait }],
+  });
+  const link = find(h.ids.main, (n) => n.tag === 'input')[0];
+  const save = named(h, 'Save PR link for ' + home);
+  link.value = 'https://example.test/pr/1';
+  save.on.click[0]();
+  link.value = 'https://example.test/pr/2';
+  save.on.click[0]();
+  await settle();
+  assert.equal(h.writes.length, 1);
+  g.go();
+  await settle();
+  assert.equal(h.writes.length, 2);
+  assert.equal(
+    h.docs.get(`results/${PRIOR}:open-home`).fixed.pr,
+    'https://example.test/pr/2',
+  );
+});
+
+test('the run record read retries once on unavailable, then shows the start form', async () => {
+  let n = 0;
+  const h = await boot({
+    onGet: (path) => {
+      if (path.startsWith('runs/') && ++n === 1) throw { code: 'unavailable' };
+    },
+  });
+  assert.ok(!byText(h, 'Start run'));
+  await h.advance(1000);
+  assert.ok(byText(h, 'Start run'));
+});
+
+test('a run record that cannot be read says so and offers Retry', async () => {
+  let broken = true;
+  const h = await boot({
+    onGet: (path) => {
+      if (broken && path.startsWith('runs/'))
+        throw { code: 'resource_exhausted' };
+    },
+  });
+  assert.match(h.ids.run.textContent, /could not be loaded: storage limit/);
+  assert.ok(!byText(h, 'Start run'));
+  broken = false;
+  byText(h, 'Retry').on.click[0]();
+  await settle();
+  assert.ok(byText(h, 'Start run'));
+});
+
+test('the runs list is a bounded, newest-first query', async () => {
+  const seed = Array.from({ length: 55 }, (_, i) => [
+    `runs/r-2026-${i}`,
+    {
+      runId: `r-2026-${i}`,
+      startedAt: new Date(Date.UTC(2026, 0, 1, 0, i)).toISOString(),
+      finishedAt: 'x',
+    },
+  ]);
+  const h = await boot({ seed });
+  const q = h.queries.find((x) => x.name === 'runs');
+  assert.deepEqual(q.order, ['startedAt', 'desc']);
+  assert.equal(q.lim, 50);
+  const from = find(h.ids.run, (n) => n.tag === 'select').pop();
+  assert.equal(from.children.length, 51); // 50 runs and "No retest"
+  assert.ok(optionValues(from).includes('r-2026-54'));
+  assert.ok(!optionValues(from).includes('r-2026-4'));
 });

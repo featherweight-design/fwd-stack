@@ -1,21 +1,23 @@
 /* exported extras */
 // Run record, issue type, per-item environment and retest. app.js calls this once after the page
 // is built, with its own handles. Every write is field-level through resultPatch; the item
-// writes go through app.js's per-doc queue (`edit`), the run doc and the retest "Mark fixed" write
-// have their own one-at-a-time guards. Every dynamic string reaches the page through textContent.
+// writes go through app.js's per-doc queue (`edit`, `enqueue`); the run doc has its own
+// one-at-a-time guard. Every dynamic string reaches the page through textContent.
 function extras(api) {
-  const { list, state, ui, byId, el, edit } = api;
+  const { list, state, ui, byId, el, edit, enqueue, confirmed } = api;
   const panel = document.getElementById('run');
   if (!state.db || !panel) return;
   const db = state.db;
   const now = () => new Date().toISOString();
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   const cap = (t) => t[0].toUpperCase() + t.slice(1);
+  // The list carries no environments of its own: they are every defaultEnv and every `where` key.
+  // A saved env outside this set is added to the select by `paint`, never blanked.
   const envs = [
     ...new Set(
       list.sections.flatMap((s) => [
         s.defaultEnv,
-        ...s.items.flatMap((i) => Object.keys(i.where)),
+        ...s.items.flatMap((i) => Object.keys(i.where || {})),
       ]),
     ),
   ].filter(Boolean);
@@ -86,8 +88,8 @@ function extras(api) {
   // ---- retest -------------------------------------------------------------------------------
   const retest = new Map(); // item id -> the earlier run's doc
   let priorRun = '';
+  let retestLoaded = Promise.resolve(); // writes wait for this, so no first result misses retestOf
   const parts = new Map();
-  const fixing = new Set();
 
   function drawRetest(id) {
     const p = parts.get(id);
@@ -102,24 +104,31 @@ function extras(api) {
     p.info.textContent = bits.filter(Boolean).join(' ');
   }
 
-  async function markFixed(id, link, msg, form) {
-    if (fixing.has(id)) return;
+  // Updates the EARLIER run's doc, queued like any other write to a doc (one at a time, in order).
+  // The copy kept on the page comes from the db after the write, not from the typed value.
+  function markFixed(id, link, msg, form) {
+    if (state.readOnly)
+      return say(msg, 'Not saved: this page is read-only', true);
     const patch = resultPatch('fixed', link.value, now());
     if (patch.error) return say(msg, 'Not saved: ' + patch.error, true);
-    fixing.add(id);
+    const key = 'results/' + resultDocId(priorRun, id);
+    const ref = db.doc(key);
     say(msg, 'Saving...');
-    try {
-      const ref = db.doc('results/' + resultDocId(priorRun, id));
-      await once(() => ref.update(patch));
-      retest.set(id, { ...retest.get(id), fixed: patch.fixed });
-      form.hidden = true;
-      say(msg, 'Marked fixed');
-      drawRetest(id);
-    } catch (e) {
-      say(msg, 'Not saved: ' + why(e), true);
-    } finally {
-      fixing.delete(id);
-    }
+    return enqueue(key, async () => {
+      try {
+        await once(() => ref.update(patch));
+        const snap = await once(() => ref.get());
+        retest.set(
+          id,
+          snap.exists ? snap.data() : { ...retest.get(id), ...patch },
+        );
+        form.hidden = true;
+        say(msg, 'Marked fixed');
+        drawRetest(id);
+      } catch (e) {
+        say(msg, 'Not saved: ' + why(e), true);
+      }
+    });
   }
 
   async function loadRetest(prior) {
@@ -127,10 +136,9 @@ function extras(api) {
     box.append(head);
     let docs;
     try {
-      const snap = await db
-        .collection('results')
-        .where('runId', '==', prior)
-        .get();
+      const snap = await once(() =>
+        db.collection('results').where('runId', '==', prior).get(),
+      );
       docs = snap.docs.map((d) => d.data());
     } catch {
       box.append(
@@ -149,13 +157,6 @@ function extras(api) {
         docs.find((d) => d.itemId === id),
       ),
     );
-    // A result for a retested item carries retestOf, in its first write only.
-    state.patchExtra = (id, kind) =>
-      kind === 'result' &&
-      retest.has(id) &&
-      !(state.confirmed.get(id) || {}).retestOf
-        ? { retestOf: priorRun }
-        : {};
     head.textContent = `Retest first (${retest.size})`;
     if (!retest.size)
       box.append(el('p', 'muted', 'Nothing from that run needs a retest.'));
@@ -169,17 +170,41 @@ function extras(api) {
     });
   }
 
+  // A write that sets a result on a retested item carries retestOf until the db confirms a doc
+  // that has it. Never a clear (result null) and never a notes, env or type write. It waits for the
+  // earlier run to load first: a click made before then is held, not sent without retestOf.
+  function wantRetest() {
+    state.patchExtra = async (id, kind, patch) => {
+      await retestLoaded;
+      return kind === 'result' &&
+        patch.result &&
+        retest.has(id) &&
+        !(confirmed.get(id) || {}).retestOf
+        ? { retestOf: priorRun }
+        : {};
+    };
+  }
+
   // ---- per-item controls --------------------------------------------------------------------
   function paint(id) {
     const p = parts.get(id);
-    const doc = normalizeResult(state.results.get(id));
+    const raw = state.results.get(id);
+    const doc = normalizeResult(raw);
     p.types.hidden = !(doc && doc.result === 'issue');
     TYPE_VALUES.forEach((t) => {
       p.tb[t].setAttribute('aria-pressed', String(!!doc && doc.type === t));
       p.tb[t].disabled = state.readOnly;
     });
-    p.env.value = (doc && doc.env) || byId.get(id).s.defaultEnv;
+    const env = (raw && raw.env) || byId.get(id).s.defaultEnv;
+    if (![...p.env.children].some((o) => o.value === env)) {
+      const o = el('option', '', env);
+      o.value = env;
+      p.env.append(o);
+    }
+    p.env.value = env;
     p.env.disabled = state.readOnly;
+    p.open.disabled = state.readOnly;
+    p.save.disabled = state.readOnly;
   }
 
   ui.forEach((u, id) => {
@@ -219,13 +244,10 @@ function extras(api) {
     link.setAttribute('aria-label', 'PR link for ' + it.title);
     const msg = el('span');
     msg.setAttribute('aria-live', 'polite');
-    form.append(
-      link,
-      button('Save link', 'Save PR link for ' + it.title, () =>
-        markFixed(id, link, msg, form),
-      ),
-      msg,
+    const save = button('Save link', 'Save PR link for ' + it.title, () =>
+      markFixed(id, link, msg, form),
     );
+    form.append(link, save, msg);
     const open = button('Mark fixed', 'Mark fixed: ' + it.title, () => {
       form.hidden = !form.hidden;
     });
@@ -233,7 +255,7 @@ function extras(api) {
     open.dataset.act = 'fixed';
     rt.append(info, open, form);
     u.extra.append(types, field('Environment', env), rt);
-    parts.set(id, { types, tb, env, rt, info });
+    parts.set(id, { types, tb, env, rt, info, open, save });
     paint(id);
   });
   state.afterItem.push(paint);
@@ -276,7 +298,10 @@ function extras(api) {
   function adopt(doc) {
     run = doc;
     drawRun();
-    if (run.retestFrom) loadRetest(run.retestFrom);
+    if (run.retestFrom) {
+      wantRetest();
+      retestLoaded = loadRetest(run.retestFrom);
+    }
   }
 
   // The first write of the run doc: get first, and set only when it is still absent. If another
@@ -367,19 +392,27 @@ function extras(api) {
   }
 
   async function init() {
+    let snap;
     try {
-      const snap = await runRef().get();
-      if (snap.exists) return adopt(snap.data());
-      let runs = [];
-      try {
-        runs = (await db.collection('runs').get()).docs.map((d) => d.data());
-      } catch {
-        /* no resume or retest choices; a run can still start */
-      }
-      drawStart(runs);
+      snap = await once(() => runRef().get());
     } catch (e) {
-      top.textContent = 'The run record could not be loaded: ' + why(e);
+      top.textContent = '';
+      top.append(
+        el('p', 'stamp bad', 'The run record could not be loaded: ' + why(e)),
+        button('Retry', 'Retry loading the run record', init),
+      );
+      return;
     }
+    if (snap.exists) return adopt(snap.data());
+    let runs = [];
+    try {
+      // The 50 most recent runs. An older run cannot be picked to resume or retest here.
+      const q = db.collection('runs').orderBy('startedAt', 'desc').limit(50);
+      runs = (await once(() => q.get())).docs.map((d) => d.data());
+    } catch {
+      /* no resume or retest choices; a run can still start */
+    }
+    drawStart(runs);
   }
   init();
 }

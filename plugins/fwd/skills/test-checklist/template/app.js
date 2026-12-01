@@ -23,12 +23,10 @@
     inflight: 0,
     fresh: false, // no run id was stored: this load started a new one
     afterItem: [], // extras hooks: called with an item id after it is drawn
-    patchExtra: null, // extras hook: (id, kind) => fields added to a write's patch
-    confirmed: null,
+    patchExtra: null, // extras hook: async (id, kind, patch) => fields added to a write's patch
   };
   const confirmed = new Map(); // item id -> last doc the db confirmed (a snapshot or our own write)
   const stale = new Set(); // ids whose textarea was kept over a newer saved value
-  state.confirmed = confirmed;
   const busy = new Map(); // item id -> writes queued or running for that doc
   const busyN = (id) => busy.get(id) || 0;
   const ui = new Map(); // item id -> { card, btn, notes, stamp }
@@ -119,6 +117,26 @@
     );
   }
 
+  // Runs `job` after every earlier job under the same key, one at a time. The job must catch its
+  // own errors. The key is an item id for this run's doc, or any other string for another doc.
+  function enqueue(key, job) {
+    busy.set(key, busyN(key) + 1);
+    const next = (chains.get(key) || Promise.resolve()).then(async () => {
+      state.inflight += 1;
+      try {
+        return await job();
+      } finally {
+        state.inflight -= 1;
+        busy.set(key, busyN(key) - 1);
+      }
+    });
+    chains.set(
+      key,
+      next.catch(() => {}),
+    );
+    return next;
+  }
+
   // One field-level write, queued behind any earlier write to the same doc. update first, so a
   // doc another device already made is never replaced. A missing doc rejects with
   // invalid_argument; then get() decides: if it exists now, update again (a second failure is a
@@ -132,7 +150,6 @@
     };
     const patch = resultPatch(kind, value, new Date().toISOString());
     if (patch.error) return reject(patch.error);
-    if (state.patchExtra) Object.assign(patch, state.patchExtra(id, kind));
     const ref = state.db.doc('results/' + resultDocId(state.runId, id));
     const once = async () => {
       try {
@@ -156,9 +173,11 @@
       });
     };
     const run = async () => {
-      state.inflight += 1;
       stamp(id, 'Saving...');
       try {
+        // Asked when this write's turn comes, so it sees what the db confirmed before it.
+        if (state.patchExtra)
+          Object.assign(patch, await state.patchExtra(id, kind, patch));
         try {
           await once();
         } catch (e) {
@@ -183,15 +202,9 @@
       } catch (e) {
         fail(id, e);
         return false;
-      } finally {
-        state.inflight -= 1;
-        busy.set(id, busyN(id) - 1);
       }
     };
-    busy.set(id, busyN(id) + 1);
-    const next = (chains.get(id) || Promise.resolve()).then(run);
-    chains.set(id, next);
-    return next;
+    return enqueue(id, run);
   }
 
   function refreshHeader() {
@@ -297,7 +310,7 @@
     it.steps.forEach((t) => steps.append(rich(el('li'), t)));
     card.append(steps);
     const where = el('p');
-    Object.entries(it.where).forEach(([env, path]) => {
+    Object.entries(it.where || {}).forEach(([env, path]) => {
       const w = el('span', 'wh');
       w.append(el('span', 'env', env), el('code', '', path));
       where.append(w);
@@ -467,6 +480,8 @@
     rich,
     write,
     edit,
+    enqueue,
+    confirmed,
     refreshItem,
     refreshHeader,
   });
