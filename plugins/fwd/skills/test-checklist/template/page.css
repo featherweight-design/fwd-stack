@@ -15,8 +15,10 @@
   --skip-bg: #e6e9ee;
   --destructive: #a4231b;
 }
+/* The guards below must keep double quotes, exactly as the page contract writes them. */
+/* prettier-ignore */
 @media (prefers-color-scheme: dark) {
-  :root:not([data-theme='light']) {
+  :root:not([data-theme="light"]) {
     --bg: #101316;
     --surface: #181c21;
     --text: #e8ebef;
@@ -32,7 +34,8 @@
     --destructive: #ff958c;
   }
 }
-:root[data-theme='dark'] {
+/* prettier-ignore */
+:root[data-theme="dark"] {
   --bg: #101316;
   --surface: #181c21;
   --text: #e8ebef;
