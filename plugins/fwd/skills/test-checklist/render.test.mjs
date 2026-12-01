@@ -26,7 +26,90 @@ test('refuses a list with an unverified label', () => {
 test('refuses an unverified marker outside item text', () => {
   const l = base();
   l.sections[0].note = 'See [[?Missing]]';
-  assert.throws(() => renderPage(l), /section start note has an unverified/);
+  assert.throws(() => renderPage(l), /sections\[0\]\.note has an unverified/);
+});
+test('refuses a marker in a where path, a tag and a before item', () => {
+  const where = base();
+  first(where).where.staging = '/x?[[?A]]';
+  assert.throws(() => renderPage(where), /where\.staging has an unverified/);
+  const tag = base();
+  first(tag).tags = ['[[?B]]'];
+  assert.throws(() => renderPage(tag), /tags\[0\] has an unverified/);
+  const before = base();
+  before.before.items = ['Use [[?C]]'];
+  assert.throws(
+    () => renderPage(before),
+    /before\.items\[0\] has an unverified/,
+  );
+});
+test('an unverified item label is reported once', () => {
+  const l = base();
+  first(l).steps[0] = 'Tap [[?Missing]]';
+  assert.equal(
+    (() => {
+      try {
+        renderPage(l);
+      } catch (e) {
+        return e.message.split('unverified label').length - 1;
+      }
+    })(),
+    1,
+  );
+});
+test('refuses an export list or an import in an inlined file', () => {
+  assert.throws(
+    () => renderPage(base(), { logic: 'const a = 1;\nexport { a };' }),
+    /logic has a top-level import or export/,
+  );
+  assert.throws(
+    () => renderPage(base(), { extras: "import x from 'y';" }),
+    /extras has a top-level import or export/,
+  );
+  assert.throws(
+    () => renderPage(base(), { app: 'export default 1;' }),
+    /app has a top-level/,
+  );
+});
+test('refuses an inlined script that does not parse', () => {
+  assert.throws(
+    () => renderPage(base(), { app: 'function (' }),
+    /does not parse/,
+  );
+});
+test('refuses a template without a placeholder', () => {
+  const t = readFileSync(join(here, 'template', 'page.html'), 'utf8');
+  assert.throws(
+    () => renderPage(base(), { template: t.replace('/*SCRIPT*/', '') }),
+    /no \/\*SCRIPT\*\/ placeholder/,
+  );
+});
+test('the shell has one script placeholder and a progressbar range', () => {
+  const t = readFileSync(join(here, 'template', 'page.html'), 'utf8');
+  assert.equal(t.split('/*SCRIPT*/').length - 1, 1);
+  assert.ok(!/\/\*(LOGIC|EXTRAS|APP)\*\//.test(t));
+  assert.match(t, /aria-valuemin="0"[^>]*aria-valuemax="100"/);
+});
+test('the two dark palettes declare the same properties', () => {
+  const css = readFileSync(join(here, 'template', 'page.css'), 'utf8');
+  const props = (block) =>
+    Object.fromEntries(
+      [...block.matchAll(/(--[\w-]+):\s*([^;]+);/g)].map((m) => [m[1], m[2]]),
+    );
+  const media = css.match(
+    /prefers-color-scheme: dark\) \{\s*:root:not\(\[data-theme="light"\]\) \{([^}]*)\}/,
+  )[1];
+  const forced = css.match(/:root\[data-theme="dark"\] \{([^}]*)\}/)[1];
+  assert.ok(Object.keys(props(media)).length > 10);
+  assert.deepEqual(props(media), props(forced));
+});
+test('the tab title is collapsed and capped, the list keeps the full title', () => {
+  const l = base();
+  l.title = `A\n  ${'long '.repeat(30)}`;
+  const html = renderPage(l);
+  const tab = html.match(/<title>([^<]*)<\/title>/)[1];
+  assert.equal(Array.from(tab).length, 60);
+  assert.ok(tab.endsWith('\u2026') && tab.startsWith('A long long'));
+  assert.equal(JSON.parse(listOf(html)).title, l.title);
 });
 test('refuses a list that fails checkList', () => {
   assert.throws(() => renderPage({}), /title is required/);

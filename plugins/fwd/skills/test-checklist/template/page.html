@@ -13,6 +13,7 @@
   <body>
     <header class="head">
       <h1 id="title">Checklist</h1>
+      <!-- The script writes a percentage to aria-valuenow (and aria-valuetext); the visible legend carries the count. -->
       <div class="prog">
         <div
           id="bar"
@@ -20,6 +21,7 @@
           role="progressbar"
           aria-label="Progress"
           aria-valuemin="0"
+          aria-valuemax="100"
           aria-valuenow="0"
         >
           <div id="fill" class="fill"></div>
@@ -36,9 +38,7 @@
       /*LIST_JSON*/
     </script>
     <script>
-      /*LOGIC*/
-      /*EXTRAS*/
-      /*APP*/
+      /*SCRIPT*/
     </script>
   </body>
 </html>

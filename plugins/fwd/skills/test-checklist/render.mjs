@@ -8,6 +8,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import vm from 'node:vm';
 
 import { isMain } from '../../lib/is-main.mjs';
 import { validateList } from './validate.mjs';
@@ -31,45 +32,79 @@ const escapeHtml = (s) =>
     (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c],
   );
 
-// Markers in text validateList does not read (item text it does).
-function strayMarkers(list) {
-  const spots = [
-    ['title', list.title],
-    ['before title', list.before.title],
-  ];
-  (list.before.items ?? []).forEach((t, i) =>
-    spots.push([`before item ${i + 1}`, t]),
-  );
-  for (const s of list.sections) {
-    spots.push(
-      [`section ${s.id} title`, s.title],
-      [`section ${s.id} note`, s.note],
-    );
-    for (const it of s.items)
-      for (const [env, path] of Object.entries(it.where))
-        spots.push([`item ${it.id} where.${env}`, path]);
-  }
-  return spots
-    .filter(([, t]) => typeof t === 'string' && t.includes('[[?'))
-    .map(([at]) => `${at} has an unverified label (a [[? marker)`);
+// Every string in the list, keys included, is checked for an unverified `[[?` marker, so no field
+// needs a hand-kept entry. Works on any shape, so it also runs on a list that fails the schema.
+const MARK = '[[?';
+function strayMarkers(value, path = 'list', out = []) {
+  if (typeof value === 'string') {
+    if (value.includes(MARK))
+      out.push(`${path} has an unverified label (a ${MARK} marker)`);
+  } else if (Array.isArray(value))
+    value.forEach((v, i) => strayMarkers(v, `${path}[${i}]`, out));
+  else if (value && typeof value === 'object')
+    for (const [k, v] of Object.entries(value)) {
+      if (k.includes(MARK))
+        out.push(
+          `a key under ${path} has an unverified label (a ${MARK} marker)`,
+        );
+      strayMarkers(v, `${path}.${k}`, out);
+    }
+  return out;
 }
 
-// The page script: logic (no imports, `export ` removed), the extras, then the core.
-export function scriptOf(opts = {}) {
-  return [
-    stripExport(opts.logic ?? read('logic.mjs')),
-    stripExport(opts.extras ?? read('template/extras.js')),
-    stripExport(opts.app ?? read('template/app.js')),
-  ].join('\n');
+// An inlined source may use plain `export const|function|class|let|var`, which the page strips.
+// Any other export form (`export { a }`, `export default`) or an import would survive stripping
+// as something else or fail in the browser, so it is refused by name.
+function checkSource(name, src) {
+  if (
+    /^import\b/m.test(src) ||
+    /^export\s+(?!(async\s+)?function\b|const\b|let\b|var\b|class\b)/m.test(src)
+  )
+    throw new Error(
+      `${name} has a top-level import or export the page cannot run`,
+    );
 }
+
+// The title for the browser tab only: whitespace collapsed, 60 characters at most.
+function tabTitle(title) {
+  const t = String(title).replace(/\s+/g, ' ').trim();
+  const chars = Array.from(t);
+  return chars.length > 60 ? `${chars.slice(0, 59).join('')}\u2026` : t;
+}
+
+// The page script: logic (no imports, `export ` removed), the extras, then the core. It is
+// syntax-checked as a whole, so a broken inlined file fails here and not in a tester's browser.
+export function scriptOf(opts = {}) {
+  const parts = [
+    ['logic', opts.logic ?? read('logic.mjs')],
+    ['extras', opts.extras ?? read('template/extras.js')],
+    ['app', opts.app ?? read('template/app.js')],
+  ];
+  for (const [name, src] of parts) checkSource(name, src);
+  const script = parts.map(([, src]) => stripExport(src)).join('\n');
+  try {
+    new vm.Script(script);
+  } catch (e) {
+    throw new Error(`the page script does not parse: ${e.message}`);
+  }
+  return script;
+}
+
+const MARKERS = ['TITLE', 'CSS', 'LIST_JSON', 'SCRIPT'];
 
 export function renderPage(list, opts = {}) {
-  const problems = validateList(list).errors;
-  if (problems.length === 0) problems.push(...strayMarkers(list));
+  const problems = [
+    ...validateList(list).errors.filter((e) => !e.includes('unverified label')),
+    ...strayMarkers(list),
+  ];
   if (problems.length)
     throw new Error(
       `cannot render the page:\n${problems.map((p) => `- ${p}`).join('\n')}`,
     );
+  const template = opts.template ?? read('template/page.html');
+  for (const m of MARKERS)
+    if (!template.includes(`/*${m}*/`))
+      throw new Error(`the page template has no /*${m}*/ placeholder`);
   const css = opts.css ?? read('template/page.css');
   const script = scriptOf(opts);
   for (const [name, src] of [
@@ -79,21 +114,20 @@ export function renderPage(list, opts = {}) {
     if (/<\/(script|style)|<!--/i.test(src))
       throw new Error(`the page ${name} contains </script, </style or <!--`);
   const values = {
-    TITLE: escapeHtml(list.title),
+    TITLE: escapeHtml(tabTitle(list.title)),
     CSS: css,
     LIST_JSON: safeJson(list),
     SCRIPT: script,
   };
-  // The three script placeholders collapse to one script body; a single pass means inlined
-  // text is never scanned for placeholders again.
-  const template = (opts.template ?? read('template/page.html')).replace(
-    /\/\*LOGIC\*\/\s*\/\*EXTRAS\*\/\s*\/\*APP\*\//,
-    '/*SCRIPT*/',
-  );
-  return template.replace(
+  // One pass, so inlined text is never scanned for placeholders again.
+  const html = template.replace(
     /\/\*(TITLE|CSS|LIST_JSON|SCRIPT)\*\//g,
     (_, key) => values[key],
   );
+  for (const m of MARKERS)
+    if (html.includes(`/*${m}*/`))
+      throw new Error(`the page still contains a /*${m}*/ placeholder`);
+  return html;
 }
 
 export function runCli(argv) {

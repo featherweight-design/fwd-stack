@@ -271,7 +271,10 @@ ul {
   color: var(--skip);
 }
 .segb:disabled {
-  opacity: 0.6;
+  background: var(--bg);
+  border-style: dashed;
+  color: var(--muted);
+  cursor: not-allowed;
 }
 textarea {
   display: block;
