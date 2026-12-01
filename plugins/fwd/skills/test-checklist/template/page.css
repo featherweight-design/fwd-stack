@@ -423,10 +423,12 @@ textarea {
   font-weight: 600;
 }
 .copybox {
+  /* Off-screen. 44px wide: at 1px it was the one control under the tap-target size (the textarea
+     rule's min-height already beat its old 1px height). */
   position: absolute;
   left: -9999px;
-  width: 1px;
-  height: 1px;
+  width: 44px;
+  height: 44px;
 }
 .copybox.shown {
   position: static;
