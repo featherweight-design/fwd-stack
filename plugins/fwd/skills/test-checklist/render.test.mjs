@@ -263,6 +263,7 @@ async function boot({
   nav = {},
   stored = {},
   storageThrows = false,
+  stub = false, // use fixtures/stub-claude.js as window.claude instead of the inline fake
 } = {}) {
   const ids = {};
   for (const id of [
@@ -392,16 +393,25 @@ async function boot({
         store[k] = v;
       },
     },
-    claude: {
-      use: async (n) =>
-        n === 'db' && !dbNull ? db : n === 'downloads' ? dl : null,
-    },
+    claude: stub
+      ? undefined
+      : {
+          use: async (n) =>
+            n === 'db' && !dbNull ? db : n === 'downloads' ? dl : null,
+        },
     setTimeout: (f, ms) => (timers.push({ id: ++seq, f, at: now + ms }), seq),
     clearTimeout: (id) => {
       const i = timers.findIndex((x) => x.id === id);
       if (i >= 0) timers.splice(i, 1);
     },
   });
+  if (stub) {
+    vm.runInContext(
+      readFileSync(join(here, 'fixtures', 'stub-claude.js'), 'utf8'),
+      ctx,
+    );
+    ctx.claude = ctx.window.claude;
+  }
   // The real extras, with one line added so tests can reach the page's own handles.
   const grab = readFileSync(
     join(here, 'template', 'extras.js'),
@@ -413,6 +423,7 @@ async function boot({
   await vm.runInContext(scriptOf({ extras: grab }), ctx);
   const h = {
     api: ctx.__api,
+    stub: ctx.window.claude?.__stub,
     reloads,
     queries,
     nav: navigator,
@@ -513,6 +524,18 @@ test('item text with markup renders as text', async () => {
   );
   const bold = find(h.ids.main, (n) => n.tag === 'b' && n.textContent === 'Go');
   assert.equal(bold.length, 1);
+});
+
+test('the shipped probe stub boots the page, takes a write and records a download', async () => {
+  const h = await boot({ stub: true, runId: RUN });
+  assert.equal(h.ids.notice.hidden, true);
+  h.btn('open-home', 'pass').on.click[0]();
+  await settle();
+  assert.equal(h.stub.docs.get(h.path('open-home')).result, 'pass');
+  bt(h, DL).on.click[0]();
+  await settle();
+  assert.equal(h.stub.saved.length, 1);
+  assert.equal(h.stub.saved[0].filename, `${RUN}.md`);
 });
 
 test('db null renders read-only with a notice', async () => {

@@ -127,10 +127,9 @@ session and cannot reach a draft Artifact page. Use
 a local copy instead:
 
 1. Render with `render.mjs --list list.json --out page.html`.
-2. Open `page.html` in Chromium at 390x844 and 1440x900, in light and dark, with a stub
-   `window.claude` defined before the page script runs. `claude.use('db')` returns a fake db (the
-   collection, doc and `onSnapshot` surface the page calls; the fake in `render.test.mjs` shows it)
-   and `claude.use('downloads')` returns `{ save: async () => {} }`.
+2. Open `page.html` in Chromium at 390x844 and 1440x900, in light and dark, with
+   `fixtures/stub-claude.js` included before the page script in the local copy. It sets
+   `window.claude` with an in-memory fake db and a `downloads.save` that records its calls.
 3. Check there is no horizontal scroll (also at 320 wide), no console errors, and that every control
    is at least 44px tall and wide, with an accessible name.
 
