@@ -292,6 +292,7 @@ async function boot({
   const docs = new Map(seed.map(([k, v]) => [k, { ...v }]));
   const reloads = [];
   const writes = [];
+  const sums = []; // summary writes, kept apart so result-write tests stay exact
   const queries = [];
   const winOn = {};
   const active = {};
@@ -319,7 +320,11 @@ async function boot({
         Object.assign(docs.get(path), data);
       },
       set: async (data) => {
-        writes.push({ op: 'set', path, data });
+        (path.startsWith('summary/') ? sums : writes).push({
+          op: 'set',
+          path,
+          data,
+        });
         if ((active[path] = (active[path] || 0) + 1) > 1) overlap.push(path);
         try {
           await step();
@@ -406,6 +411,7 @@ async function boot({
     queries,
     nav: navigator,
     overlap,
+    sums,
     win: (type) => (winOn[type] ?? []).forEach((f) => f()),
     runId: () => store['checklist.run'],
     ids,
@@ -1226,8 +1232,7 @@ const bt = (h, label) =>
     .at(0);
 const cardOf = (h, item) =>
   find(h.ids.main, (n) => n.tag === 'article' && n.id === 'item-' + item)[0];
-const sumWrites = (h) =>
-  h.writes.filter((w) => w.path === 'summary/' + h.runId());
+const sumWrites = (h) => h.sums;
 const NEXT = 'Go to the next item to do';
 const ISSUES = 'Show issues only';
 
