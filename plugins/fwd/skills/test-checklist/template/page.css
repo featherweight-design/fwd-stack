@@ -378,6 +378,11 @@ textarea {
   content: '\2713\00a0';
 }
 .tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  align-items: flex-end;
+  position: relative;
   margin: 0 0 16px;
   padding: 12px;
   background: var(--surface);
@@ -386,7 +391,26 @@ textarea {
 }
 .tools label {
   display: block;
-  margin: 8px 0;
+  flex: 1 1 160px;
+  min-width: 0;
+  margin: 0;
+}
+.tools .btn {
+  margin: 0;
+}
+.tools p {
+  flex: 1 1 100%;
+  margin: 0;
+}
+/* An empty status, summary or export message paragraph in the panel takes no room but stays in the
+   page for screen readers (live regions). */
+.tools p:empty {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  min-height: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
 }
 .item.is-blocked {
   background: var(--bg);
