@@ -21,9 +21,14 @@
     results: new Map(),
     readOnly: false,
     inflight: 0,
+    fresh: false, // no run id was stored: this load started a new one
+    afterItem: [], // extras hooks: called with an item id after it is drawn
+    patchExtra: null, // extras hook: (id, kind) => fields added to a write's patch
+    confirmed: null,
   };
   const confirmed = new Map(); // item id -> last doc the db confirmed (a snapshot or our own write)
   const stale = new Set(); // ids whose textarea was kept over a newer saved value
+  state.confirmed = confirmed;
   const busy = new Map(); // item id -> writes queued or running for that doc
   const busyN = (id) => busy.get(id) || 0;
   const ui = new Map(); // item id -> { card, btn, notes, stamp }
@@ -75,6 +80,7 @@
     } catch {
       /* storage blocked: a fresh run id each load */
     }
+    state.fresh = true;
     const d = new Date().toISOString();
     const rand = Math.random().toString(36).slice(2, 6).padEnd(4, '0');
     const id = `r-${d.slice(0, 10).replace(/-/g, '')}-${d.slice(11, 16).replace(':', '')}-${rand}`;
@@ -100,6 +106,7 @@
       RESULT_VALUES.forEach((k) => (u.btn[k].disabled = true));
       u.notes.readOnly = true;
     });
+    byId.forEach((_, id) => state.afterItem.forEach((f) => f(id)));
   }
   function fail(id, e) {
     const c = code(e);
@@ -125,6 +132,7 @@
     };
     const patch = resultPatch(kind, value, new Date().toISOString());
     if (patch.error) return reject(patch.error);
+    if (state.patchExtra) Object.assign(patch, state.patchExtra(id, kind));
     const ref = state.db.doc('results/' + resultDocId(state.runId, id));
     const once = async () => {
       try {
@@ -220,24 +228,18 @@
         stale.delete(id);
       }
     }
+    state.afterItem.forEach((f) => f(id));
   }
 
-  async function pick(id, clicked) {
+  // An optimistic field-level change: `local` makes the new doc, write sends the patch, and a
+  // failure puts back what the db last confirmed (not the value before this change, which may
+  // itself be unconfirmed), unless a later queued write for the doc decides the state.
+  async function edit(id, kind, value, local) {
     if (state.readOnly) return;
-    const prev = state.results.get(id);
-    const cur = normalizeResult(prev);
-    const next = nextResult(cur ? cur.result : null, clicked);
-    state.results.set(id, {
-      ...prev,
-      itemId: id,
-      result: next,
-      type: next === 'issue' && cur ? cur.type : null,
-    });
+    state.results.set(id, local(state.results.get(id)));
     refreshItem(id);
     refreshHeader();
-    if (await write(id, 'result', next)) return;
-    // A later queued write for this doc decides the final state. Otherwise go back to what the
-    // db last confirmed, not to the value before this click (which may itself be unconfirmed).
+    if (await write(id, kind, value)) return;
     if (busyN(id)) return;
     const ok = confirmed.get(id);
     if (ok) state.results.set(id, ok);
@@ -245,6 +247,18 @@
     refreshItem(id);
     refreshHeader();
     say('That change could not be saved, so it was put back.', 'save');
+  }
+
+  function pick(id, clicked) {
+    const prev = state.results.get(id);
+    const cur = normalizeResult(prev);
+    const next = nextResult(cur ? cur.result : null, clicked);
+    return edit(id, 'result', next, (p) => ({
+      ...p,
+      itemId: id,
+      result: next,
+      type: next === 'issue' && cur ? cur.type : null,
+    }));
   }
 
   async function saveNotes(id) {
@@ -308,7 +322,8 @@
       btn[k] = b;
       seg.append(b);
     });
-    card.append(seg);
+    const extra = el('div', 'extra');
+    card.append(seg, extra);
     const notes = el('textarea');
     notes.dataset.item = it.id;
     notes.setAttribute('aria-label', 'Notes for ' + it.title);
@@ -326,7 +341,7 @@
     st.dataset.item = it.id;
     st.setAttribute('aria-live', 'polite');
     card.append(lab, st);
-    ui.set(it.id, { card, btn, notes, stamp: st });
+    ui.set(it.id, { card, btn, notes, stamp: st, extra });
     return card;
   }
 
@@ -451,6 +466,7 @@
     el,
     rich,
     write,
+    edit,
     refreshItem,
     refreshHeader,
   });

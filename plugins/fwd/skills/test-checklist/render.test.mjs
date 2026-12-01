@@ -247,6 +247,8 @@ async function boot({
   failWith = null,
   plan = [],
   onGet = null,
+  runId = '',
+  seed = [],
 } = {}) {
   const ids = {};
   for (const id of [
@@ -259,6 +261,7 @@ async function boot({
     'notice',
     'before',
     'main',
+    'run',
   ])
     ids[id] = new N('div');
   ids.list.textContent = JSON.stringify(list);
@@ -270,8 +273,9 @@ async function boot({
   const timers = [];
   let now = 0;
   let seq = 0;
-  const store = {};
-  const docs = new Map();
+  const store = runId ? { 'checklist.run': runId } : {};
+  const docs = new Map(seed.map(([k, v]) => [k, { ...v }]));
+  const reloads = [];
   const writes = [];
   const t = { next: null, err: null, subs: 0 };
   // plan: one entry per update/set call, in order: { wait: Promise, error } or nothing.
@@ -299,18 +303,29 @@ async function boot({
         docs.set(path, { ...data });
       },
     }),
-    collection: () => ({
-      where: () => ({
-        onSnapshot: (n, e) => (
-          (t.subs += 1),
-          Object.assign(t, { next: n, err: e })
-        ),
-      }),
-    }),
+    collection: (name) => {
+      const rows = (f, v) =>
+        [...docs]
+          .filter(([p, d]) => p.startsWith(name + '/') && (!f || d[f] === v))
+          .map(([p, d]) => ({ id: p.slice(name.length + 1), data: () => d }));
+      return {
+        get: async () => ({ docs: rows() }),
+        where: (f, _op, v) => ({
+          get: async () => ({ docs: rows(f, v) }),
+          onSnapshot: (n, e) => (
+            (t.subs += 1),
+            Object.assign(t, { next: n, err: e })
+          ),
+        }),
+      };
+    },
   };
   const ctx = vm.createContext({
     document: doc,
-    window: { addEventListener() {} },
+    window: {
+      addEventListener() {},
+      location: { reload: () => reloads.push(1) },
+    },
     localStorage: {
       getItem: (k) => store[k] ?? null,
       setItem: (k, v) => (store[k] = v),
@@ -322,10 +337,20 @@ async function boot({
       if (i >= 0) timers.splice(i, 1);
     },
   });
-  const grab = 'function extras(api) { globalThis.__api = api; }';
+  // The real extras, with one line added so tests can reach the page's own handles.
+  const grab = readFileSync(
+    join(here, 'template', 'extras.js'),
+    'utf8',
+  ).replace(
+    'function extras(api) {',
+    'function extras(api) {\n  globalThis.__api = api;',
+  );
   await vm.runInContext(scriptOf({ extras: grab }), ctx);
   const h = {
     api: ctx.__api,
+    reloads,
+    runId: () => store['checklist.run'],
+    stored: () => store['checklist.run'],
     ids,
     docs,
     writes,
@@ -334,7 +359,12 @@ async function boot({
     emit: (fromCache = false) =>
       t.next({
         metadata: { fromCache },
-        docs: [...docs.values()].map((d) => ({ data: () => d })),
+        docs: [...docs]
+          .filter(
+            ([p, d]) =>
+              p.startsWith('results/') && d.runId === store['checklist.run'],
+          )
+          .map(([, d]) => ({ data: () => d })),
       }),
     btn: (item, act) =>
       find(
@@ -510,7 +540,11 @@ test('progress writes a percentage and the count text', async () => {
 test('every id the script reads exists in the shell', () => {
   const html = renderPage(base());
   const app = readFileSync(join(here, 'template', 'app.js'), 'utf8');
-  for (const [, id] of app.matchAll(/\$\('([a-z-]+)'\)/g))
+  const ex = readFileSync(join(here, 'template', 'extras.js'), 'utf8');
+  for (const [, id] of [
+    ...app.matchAll(/\$\('([a-z-]+)'\)/g),
+    ...ex.matchAll(/getElementById\('([a-z-]+)'\)/g),
+  ])
     assert.ok(html.includes(`id="${id}"`), id);
 });
 
@@ -524,6 +558,7 @@ const gate = () => {
 test('a doc another device creates between update and get is updated, not replaced', async () => {
   const h = await boot({
     onGet: (path, docs) =>
+      path.startsWith('results/') &&
       docs.set(path, {
         runId: 'x',
         itemId: 'open-home',
@@ -680,4 +715,276 @@ test('notes typed while read-only stay pending and say Not saved', async () => {
     'Not saved: this page is read-only',
   );
   assert.equal(ta.value, 'kept');
+});
+
+const RUN = 'r-20261201-0900-cccc';
+const PRIOR = 'r-20261101-1000-aaaa';
+const runDoc = (o = {}) => [
+  'runs/' + RUN,
+  {
+    runId: RUN,
+    deploy: 'd1',
+    env: 'staging',
+    tester: 'Sam',
+    device: 'phone',
+    startedAt: '2026-12-01T09:00:00.000Z',
+    finishedAt: null,
+    ...o,
+  },
+];
+const priorIssue = (o = {}) => [
+  `results/${PRIOR}:open-home`,
+  {
+    runId: PRIOR,
+    itemId: 'open-home',
+    result: 'issue',
+    type: 'bug',
+    env: 'staging',
+    notes: 'it broke',
+    fixed: null,
+    retestOf: null,
+    updatedAt: '2026-11-01T10:00:00.000Z',
+    ...o,
+  },
+];
+const retestSeed = () => [runDoc({ retestFrom: PRIOR }), priorIssue()];
+const pathOf = (path, f) => (n) => n.tag === path && f(n);
+const byText = (h, text) =>
+  find(h.ids.run, (n) => n.tag === 'button' && n.textContent === text)[0];
+const runWrites = (h) => h.writes.filter((w) => w.path.startsWith('runs/'));
+const typeBtn = (h, item, t) =>
+  find(h.ids.main, (n) => n.dataset.item === item && n.dataset.type === t)[0];
+const envSel = (h, item) =>
+  find(
+    h.ids.main,
+    pathOf('select', (n) => n.dataset.item === item),
+  )[0];
+const home = 'Open the home page';
+const named = (h, label) =>
+  find(
+    h.ids.main,
+    (n) => n.tag === 'button' && n.attrs['aria-label'] === label,
+  )[0];
+const inputs = (h) => find(h.ids.run, (n) => n.tag === 'input');
+
+test('starting a run writes a run doc once', async () => {
+  const h = await boot();
+  inputs(h)[0].value = '  Sam ';
+  const go = byText(h, 'Start run');
+  go.on.click[0]();
+  go.on.click[0]();
+  await settle();
+  const w = runWrites(h);
+  assert.deepEqual(
+    w.map((x) => x.op),
+    ['set'],
+  );
+  assert.equal(w[0].data.tester, 'Sam');
+  assert.equal(w[0].data.finishedAt, null);
+  assert.equal(w[0].data.runId, h.runId());
+  assert.match(h.ids.run.textContent, /Run r-/);
+});
+
+test('a run doc another device made first is kept, not replaced', async () => {
+  let n = 0;
+  const h = await boot({
+    runId: RUN,
+    onGet: (path, docs) => {
+      if (path.startsWith('runs/') && ++n === 2)
+        docs.set(...runDoc({ tester: 'theirs' }));
+    },
+  });
+  byText(h, 'Start run').on.click[0]();
+  await settle();
+  assert.equal(runWrites(h).length, 0);
+  assert.match(h.ids.run.textContent, /theirs/);
+});
+
+test('a run doc that cannot be saved says so and keeps the form', async () => {
+  const h = await boot({ plan: [{ error: { code: 'resource_exhausted' } }] });
+  inputs(h)[0].value = 'Sam';
+  byText(h, 'Start run').on.click[0]();
+  await settle();
+  assert.match(h.ids.run.textContent, /Not saved: storage limit reached/);
+  assert.equal(inputs(h)[0].value, 'Sam');
+  assert.equal(byText(h, 'Start run').disabled, false);
+});
+
+test('finish writes finishedAt only', async () => {
+  const h = await boot({ runId: RUN, seed: [runDoc()] });
+  byText(h, 'Finish run').on.click[0]();
+  await settle();
+  assert.deepEqual(
+    runWrites(h).map((w) => [w.op, Object.keys(w.data)]),
+    [['update', ['finishedAt']]],
+  );
+  assert.match(h.ids.run.textContent, /Finished 20/);
+});
+
+test('a finish that fails says so and can be retried', async () => {
+  const h = await boot({
+    runId: RUN,
+    seed: [runDoc()],
+    plan: [{ error: { code: 'resource_exhausted' } }],
+  });
+  byText(h, 'Finish run').on.click[0]();
+  await settle();
+  assert.match(h.ids.run.textContent, /Not saved: storage limit reached/);
+  assert.ok(byText(h, 'Finish run'));
+});
+
+test('a fresh load lists unfinished runs to resume, and resuming reloads', async () => {
+  const h = await boot({
+    seed: [
+      ['runs/' + PRIOR, { ...runDoc()[1], runId: PRIOR }],
+      [
+        'runs/r-20261001-1000-bbbb',
+        { ...runDoc()[1], runId: 'r-20261001-1000-bbbb', finishedAt: 'x' },
+      ],
+    ],
+  });
+  assert.ok(!byText(h, 'Resume r-20261001-1000-bbbb'));
+  byText(h, 'Resume ' + PRIOR + ' (Sam)').on.click[0]();
+  assert.equal(h.reloads.length, 1);
+  assert.equal(h.stored(), PRIOR);
+});
+
+test('a stored run id does not offer other runs to resume', async () => {
+  const h = await boot({
+    runId: RUN,
+    seed: [['runs/' + PRIOR, { ...runDoc()[1], runId: PRIOR }]],
+  });
+  assert.ok(!byText(h, 'Resume ' + PRIOR + ' (Sam)'));
+});
+
+test('choosing issue shows the type picker and writes no notes field', async () => {
+  const h = await boot();
+  h.remote('open-home', { result: null, type: null, env: 'staging' });
+  click(h, 'open-home', 'issue');
+  await settle();
+  assert.deepEqual(Object.keys(h.writes[0].data).sort(), [
+    'result',
+    'updatedAt',
+  ]);
+  const picker = find(h.ids.main, (n) => n.className === 'seg types')[0];
+  assert.equal(picker.hidden, false);
+  typeBtn(h, 'open-home', 'bug').on.click[0]();
+  await settle();
+  assert.deepEqual(Object.keys(h.writes[1].data).sort(), ['type', 'updatedAt']);
+  assert.equal(typeBtn(h, 'open-home', 'bug').attrs['aria-pressed'], 'true');
+});
+
+test('a type that cannot be saved goes back to the confirmed state', async () => {
+  const h = await boot({
+    plan: [null, { error: { code: 'resource_exhausted' } }],
+  });
+  h.remote('open-home', { result: null, type: null });
+  click(h, 'open-home', 'issue');
+  await settle();
+  typeBtn(h, 'open-home', 'copy').on.click[0]();
+  await settle();
+  assert.equal(typeBtn(h, 'open-home', 'copy').attrs['aria-pressed'], 'false');
+  assert.match(h.stamp('open-home').textContent, /^Not saved/);
+});
+
+test('environment change writes env only', async () => {
+  const h = await boot();
+  h.remote('open-home', { result: null, env: 'staging' });
+  const sel = envSel(h, 'open-home');
+  assert.equal(sel.value, 'staging');
+  sel.value = 'production';
+  fire(sel, 'change');
+  await settle();
+  assert.deepEqual(Object.keys(h.writes[0].data).sort(), ['env', 'updatedAt']);
+  assert.equal(h.writes[0].data.env, 'production');
+});
+
+test('retest result sets retestOf in the first write and leaves the old doc unchanged', async () => {
+  const h = await boot({ runId: RUN, seed: retestSeed() });
+  const before = JSON.stringify(h.docs.get(`results/${PRIOR}:open-home`));
+  assert.match(h.ids.run.textContent, /Retest first \(1\)/);
+  assert.match(h.ids.main.textContent, /it broke/);
+  click(h, 'open-home', 'pass');
+  await settle();
+  assert.equal(h.writes[0].data.retestOf, PRIOR);
+  click(h, 'open-home', 'pass');
+  await settle();
+  const last = h.writes[h.writes.length - 1];
+  assert.equal(last.data.result, null);
+  assert.equal('retestOf' in last.data, false);
+  assert.equal(
+    JSON.stringify(h.docs.get(`results/${PRIOR}:open-home`)),
+    before,
+  );
+  assert.ok(h.writes.every((w) => !w.path.includes(PRIOR)));
+});
+
+test('retestOf is sent again when the first write failed', async () => {
+  const h = await boot({
+    runId: RUN,
+    seed: retestSeed(),
+    plan: [{ error: { code: 'resource_exhausted' } }],
+  });
+  click(h, 'open-home', 'pass');
+  await settle();
+  click(h, 'open-home', 'pass');
+  await settle();
+  assert.equal(h.writes[0].data.retestOf, PRIOR);
+  assert.equal(h.writes[1].data.retestOf, PRIOR);
+});
+
+test('an item that is not carried over gets no retestOf', async () => {
+  const h = await boot({ runId: RUN, seed: retestSeed() });
+  h.remote('write-note', { result: null });
+  click(h, 'write-note', 'pass');
+  await settle();
+  assert.equal('retestOf' in h.writes[0].data, false);
+});
+
+test('mark fixed rejects a non-https link and keeps what was typed', async () => {
+  const h = await boot({ runId: RUN, seed: retestSeed() });
+  named(h, 'Mark fixed: ' + home).on.click[0]();
+  const link = find(h.ids.main, (n) => n.tag === 'input')[0];
+  link.value = 'http://example.test/pr/1';
+  named(h, 'Save PR link for ' + home).on.click[0]();
+  await settle();
+  assert.equal(h.writes.length, 0);
+  assert.equal(link.value, 'http://example.test/pr/1');
+  const card = h.ids.main.textContent;
+  assert.match(card, /Not saved: the PR link must start with https:\/\//);
+  link.value = 'https://example.test/pr/1';
+  named(h, 'Save PR link for ' + home).on.click[0]();
+  await settle();
+  assert.deepEqual(
+    h.writes.map((w) => [w.path, Object.keys(w.data).sort()]),
+    [[`results/${PRIOR}:open-home`, ['fixed', 'updatedAt']]],
+  );
+  assert.equal(
+    h.docs.get(`results/${PRIOR}:open-home`).fixed.pr,
+    'https://example.test/pr/1',
+  );
+  assert.match(h.ids.main.textContent, /Marked fixed: https:\/\/example.test/);
+});
+
+test('a mark fixed write that fails says so', async () => {
+  const h = await boot({
+    runId: RUN,
+    seed: retestSeed(),
+    plan: [{ error: { code: 'resource_exhausted' } }],
+  });
+  const link = find(h.ids.main, (n) => n.tag === 'input')[0];
+  link.value = 'https://example.test/pr/2';
+  named(h, 'Save PR link for ' + home).on.click[0]();
+  await settle();
+  assert.match(h.ids.main.textContent, /Not saved: storage limit reached/);
+  assert.equal(link.value, 'https://example.test/pr/2');
+  assert.equal(h.docs.get(`results/${PRIOR}:open-home`).fixed, null);
+});
+
+test('a revoked db disables the type and environment controls', async () => {
+  const h = await boot({ failWith: { code: 'revoked' } });
+  click(h, 'open-home', 'pass');
+  await settle();
+  assert.equal(envSel(h, 'open-settings').disabled, true);
+  assert.equal(typeBtn(h, 'open-settings', 'bug').disabled, true);
 });

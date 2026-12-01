@@ -298,6 +298,56 @@ textarea {
   color: var(--issue);
   font-weight: 600;
 }
+[hidden] {
+  display: none !important;
+}
+.run {
+  margin: 0 0 16px;
+  padding: 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.run label,
+.extra label {
+  display: block;
+  margin: 8px 0;
+}
+.fld,
+.btn {
+  min-height: 44px;
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font: inherit;
+}
+.fld {
+  display: block;
+  width: 100%;
+  background: var(--bg);
+  color: var(--text);
+}
+.btn {
+  margin: 4px 8px 4px 0;
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 600;
+}
+.btn:disabled {
+  border-style: dashed;
+  color: var(--muted);
+  cursor: not-allowed;
+}
+.jump {
+  display: inline-block;
+  min-height: 44px;
+  line-height: 44px;
+}
+.types .segb {
+  min-width: 0;
+  padding: 0 4px;
+}
+
 @media (prefers-reduced-motion: reduce) {
   * {
     transition: none !important;
