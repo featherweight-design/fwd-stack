@@ -80,10 +80,10 @@ test('a route covered only by a non-default environment where entry counts', () 
 test('feature coverage matches a whole word or phrase, not a substring', () => {
   const { errors } = run(base(), {
     ...opts,
-    features: ['share', 'Turn on sharing', 'a.c'],
+    features: ['shar', 'Turn on sharing', 'a.c'],
   });
   assert.deepEqual(errors, [
-    'feature share has no item',
+    'feature shar has no item',
     'feature a.c has no item',
   ]);
 });
