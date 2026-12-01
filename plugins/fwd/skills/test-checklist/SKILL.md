@@ -123,7 +123,7 @@ the orchestrator render and publish it.
 
 **Before first publish.** Run a real browser pass on the first adopting app's draft and record the
 result in the PR or the run notes. The `fwd:ui-probe` runner cannot do it: it needs a signed-in
-session and cannot reach a draft Artifact page, and its widths are not the ones this page needs. Use
+session and cannot reach a draft Artifact page. Use
 a local copy instead:
 
 1. Render with `render.mjs --list list.json --out page.html`.

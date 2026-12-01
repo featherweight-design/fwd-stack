@@ -402,7 +402,8 @@ textarea {
   flex: 1 1 100%;
   margin: 0;
 }
-/* An empty message line takes no room but stays in the page for screen readers (live regions). */
+/* An empty status, summary or export message paragraph in the panel takes no room but stays in the
+   page for screen readers (live regions). */
 .tools p:empty {
   position: absolute;
   width: 1px;
