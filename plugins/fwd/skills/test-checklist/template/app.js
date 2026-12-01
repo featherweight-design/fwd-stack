@@ -22,6 +22,9 @@
     readOnly: false,
     inflight: 0,
   };
+  const confirmed = new Map(); // item id -> last doc the db confirmed (a snapshot or our own write)
+  const busy = new Map(); // item id -> writes queued or running for that doc
+  const busyN = (id) => busy.get(id) || 0;
   const ui = new Map(); // item id -> { card, btn, notes, stamp }
   const pills = new Map(); // section id -> count element
   const pending = new Map(); // item id -> { timer }: notes typed and not yet saved
@@ -29,6 +32,11 @@
   const code = (e) => (e && e.code) || '';
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   const jitter = () => 200 + Math.random() * 600;
+  let loadTimer = 0;
+  let loadingNotice = false;
+  let retried = false;
+  let headerSig = '';
+  let noticeKind = '';
 
   function el(tag, cls, text) {
     const n = document.createElement(tag);
@@ -46,9 +54,17 @@
       });
     return parent;
   }
-  function notice(text) {
+  function notice(text, kind) {
     $('notice').textContent = text;
     $('notice').hidden = !text;
+    noticeKind = text ? kind || '' : '';
+  }
+  // The lock notice wins: nothing else may replace it once the page is read-only.
+  function say(text, kind) {
+    if (!state.readOnly) notice(text, kind);
+  }
+  function clearNotice(kind) {
+    if (noticeKind === kind) notice('');
   }
   function currentRunId() {
     const re = /^r-\d{8}-\d{4}-[a-z0-9]{4}$/;
@@ -76,7 +92,9 @@
   }
   function lockPage(text) {
     state.readOnly = true;
-    notice(text);
+    clearTimeout(loadTimer);
+    loadingNotice = false;
+    notice(text, 'lock');
     ui.forEach((u) => {
       RESULT_VALUES.forEach((k) => (u.btn[k].disabled = true));
       u.notes.readOnly = true;
@@ -84,10 +102,7 @@
   }
   function fail(id, e) {
     const c = code(e);
-    if (LOCK.includes(c))
-      lockPage(
-        'Saving has been turned off for this page. What is on screen is not saved.',
-      );
+    if (LOCK.includes(c)) lockPage(LOCK_TEXT);
     stamp(
       id,
       c === 'quota_exceeded' || c === 'resource_exhausted'
@@ -96,27 +111,40 @@
     );
   }
 
-  // One field-level write. update first, so a doc another device already made is never replaced;
-  // only a missing doc (invalid_argument) gets the skeleton set. unavailable retries once.
+  // One field-level write, queued behind any earlier write to the same doc. update first, so a
+  // doc another device already made is never replaced. A missing doc rejects with
+  // invalid_argument; then get() decides: if it exists now, update again (a second failure is a
+  // real error); only if it is still absent is the skeleton set. The window between that get and
+  // the set is a few ms and is last-writer-wins, because the db has no create-if-absent.
+  // unavailable retries the whole write once.
   function write(id, kind, value) {
+    const reject = (why) => {
+      stamp(id, 'Not saved: ' + why);
+      return Promise.resolve(false);
+    };
     const patch = resultPatch(kind, value, new Date().toISOString());
-    if (patch.error) return Promise.resolve(false);
+    if (patch.error) return reject(patch.error);
     const ref = state.db.doc('results/' + resultDocId(state.runId, id));
     const once = async () => {
       try {
         await ref.update(patch);
+        return;
       } catch (e) {
         if (code(e) !== 'invalid_argument') throw e;
-        await ref.set({
-          ...skeleton(
-            state.runId,
-            id,
-            byId.get(id).s.defaultEnv,
-            patch.updatedAt,
-          ),
-          ...patch,
-        });
       }
+      if ((await ref.get()).exists) {
+        await ref.update(patch);
+        return;
+      }
+      await ref.set({
+        ...skeleton(
+          state.runId,
+          id,
+          byId.get(id).s.defaultEnv,
+          patch.updatedAt,
+        ),
+        ...patch,
+      });
     };
     const run = async () => {
       state.inflight += 1;
@@ -129,6 +157,11 @@
           await wait(jitter());
           await once();
         }
+        confirmed.set(id, {
+          ...(confirmed.get(id) || { itemId: id, runId: state.runId }),
+          ...patch,
+        });
+        clearNotice('save');
         stamp(
           id,
           'Saved ' +
@@ -143,8 +176,10 @@
         return false;
       } finally {
         state.inflight -= 1;
+        busy.set(id, busyN(id) - 1);
       }
     };
+    busy.set(id, busyN(id) + 1);
     const next = (chains.get(id) || Promise.resolve()).then(run);
     chains.set(id, next);
     return next;
@@ -152,6 +187,9 @@
 
   function refreshHeader() {
     const c = counts(list, state.results);
+    const sig = JSON.stringify(c);
+    if (sig === headerSig) return;
+    headerSig = sig;
     $('legend').textContent = `${c.done} of ${c.total} done`;
     const pct = c.total ? Math.round((c.done / c.total) * 100) : 0;
     $('bar').setAttribute('aria-valuenow', String(pct));
@@ -197,17 +235,26 @@
     refreshItem(id);
     refreshHeader();
     if (await write(id, 'result', next)) return;
-    if (prev) state.results.set(id, prev);
+    // A later queued write for this doc decides the final state. Otherwise go back to what the
+    // db last confirmed, not to the value before this click (which may itself be unconfirmed).
+    if (busyN(id)) return;
+    const ok = confirmed.get(id);
+    if (ok) state.results.set(id, ok);
     else state.results.delete(id);
     refreshItem(id);
     refreshHeader();
+    say('That change could not be saved, so it was put back.', 'save');
   }
 
   async function saveNotes(id) {
     const entry = pending.get(id);
-    if (!entry || state.readOnly) return;
+    if (!entry) return;
     clearTimeout(entry.timer);
     entry.timer = 0;
+    if (state.readOnly) {
+      stamp(id, 'Not saved: this page is read-only');
+      return;
+    }
     const notes = ui.get(id).notes;
     const value = notes.value;
     const ok = await write(id, 'notes', value);
@@ -315,26 +362,52 @@
       $('main').append(el('p', 'muted', 'This checklist has no items yet.'));
   }
 
-  let loadTimer = 0;
-  let loadingNotice = false;
-  let retried = false;
+  const sig = (doc) => JSON.stringify(normalizeResult(doc));
+  // Merges into state.results: an item with a write queued or running keeps its local value
+  // (a snapshot, a cached one especially, may not include that write yet). Only items whose
+  // normalised doc changed are redrawn.
   function onSnap(snap) {
     if (!snap.metadata || !snap.metadata.fromCache) {
       clearTimeout(loadTimer);
-      if (loadingNotice && !state.readOnly) notice('');
+      if (loadingNotice) clearNotice('load');
       loadingNotice = false;
     }
-    const m = new Map();
+    const server = new Map();
     (snap.docs || []).forEach((d) => {
       const data = d.data();
-      if (data && byId.has(data.itemId)) m.set(data.itemId, data);
+      if (data && byId.has(data.itemId)) server.set(data.itemId, data);
     });
-    state.results = m;
-    byId.forEach((_, id) => refreshItem(id));
+    const changed = [];
+    byId.forEach((_, id) => {
+      if (busyN(id)) return;
+      const doc = server.get(id);
+      const before = sig(state.results.get(id));
+      if (doc) {
+        state.results.set(id, doc);
+        confirmed.set(id, doc);
+      } else {
+        state.results.delete(id);
+        confirmed.delete(id);
+      }
+      if (sig(doc) !== before) changed.push(id);
+    });
+    changed.forEach(refreshItem);
     refreshHeader();
   }
+  const LOCK_TEXT =
+    'Saving has been turned off for this page. What is on screen is not saved.';
   // Called once from start-up, and once more after a transient error. Never from render.
   function subscribe() {
+    clearTimeout(loadTimer);
+    loadingNotice = true;
+    loadTimer = setTimeout(
+      () =>
+        say(
+          'Still loading saved results. You can keep going; changes sync when the connection returns.',
+          'load',
+        ),
+      10000,
+    );
     state.db
       .collection('results')
       .where('runId', '==', state.runId)
@@ -344,13 +417,11 @@
         if (c === 'unavailable' && !retried) {
           retried = true;
           setTimeout(subscribe, jitter());
-        } else if (LOCK.includes(c))
-          lockPage(
-            'Saving has been turned off for this page. What is on screen is not saved.',
-          );
+        } else if (LOCK.includes(c)) lockPage(LOCK_TEXT);
         else
-          notice(
-            'Saved results could not be loaded. Changes you make may not sync.',
+          // Without the saved results a write could overwrite a teammate's, so stop writing.
+          lockPage(
+            'Saved results could not be loaded, so this checklist is read-only. Text you typed stays on screen.',
           );
       });
   }
@@ -367,17 +438,7 @@
     lockPage(
       'Saving is not available in this view, so the checklist is read-only.',
     );
-  else {
-    loadingNotice = true;
-    loadTimer = setTimeout(
-      () =>
-        notice(
-          'Still loading saved results. You can keep going; changes sync when the connection returns.',
-        ),
-      10000,
-    );
-    subscribe();
-  }
+  else subscribe();
   window.addEventListener('online', () =>
     pending.forEach((_, id) => saveNotes(id)),
   );

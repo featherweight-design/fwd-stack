@@ -241,7 +241,13 @@ const settle = async () => {
   for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
 };
 
-async function boot({ list = base(), dbNull = false, failWith = null } = {}) {
+async function boot({
+  list = base(),
+  dbNull = false,
+  failWith = null,
+  plan = [],
+  onGet = null,
+} = {}) {
   const ids = {};
   for (const id of [
     'list',
@@ -267,23 +273,38 @@ async function boot({ list = base(), dbNull = false, failWith = null } = {}) {
   const store = {};
   const docs = new Map();
   const writes = [];
-  const t = { next: null, err: null };
+  const t = { next: null, err: null, subs: 0 };
+  // plan: one entry per update/set call, in order: { wait: Promise, error } or nothing.
+  const step = async () => {
+    const b = plan.shift();
+    if (b && b.wait) await b.wait;
+    if (b && b.error) throw b.error;
+  };
   const db = {
     doc: (path) => ({
+      get: async () => {
+        if (onGet) onGet(path, docs);
+        return { exists: docs.has(path), data: () => docs.get(path) };
+      },
       update: async (data) => {
         writes.push({ op: 'update', path, data });
         if (failWith) throw failWith;
+        await step();
         if (!docs.has(path)) throw { code: 'invalid_argument' };
         Object.assign(docs.get(path), data);
       },
       set: async (data) => {
         writes.push({ op: 'set', path, data });
+        await step();
         docs.set(path, { ...data });
       },
     }),
     collection: () => ({
       where: () => ({
-        onSnapshot: (n, e) => Object.assign(t, { next: n, err: e }),
+        onSnapshot: (n, e) => (
+          (t.subs += 1),
+          Object.assign(t, { next: n, err: e })
+        ),
       }),
     }),
   };
@@ -301,8 +322,10 @@ async function boot({ list = base(), dbNull = false, failWith = null } = {}) {
       if (i >= 0) timers.splice(i, 1);
     },
   });
-  await vm.runInContext(scriptOf(), ctx);
+  const grab = 'function extras(api) { globalThis.__api = api; }';
+  await vm.runInContext(scriptOf({ extras: grab }), ctx);
   const h = {
+    api: ctx.__api,
     ids,
     docs,
     writes,
@@ -485,4 +508,172 @@ test('every id the script reads exists in the shell', () => {
   const app = readFileSync(join(here, 'template', 'app.js'), 'utf8');
   for (const [, id] of app.matchAll(/\$\('([a-z-]+)'\)/g))
     assert.ok(html.includes(`id="${id}"`), id);
+});
+
+const click = (h, item, act) => h.btn(item, act).on.click[0]();
+const gate = () => {
+  let go;
+  const wait = new Promise((r) => (go = r));
+  return { wait, go };
+};
+
+test('a doc another device creates between update and get is updated, not replaced', async () => {
+  const h = await boot({
+    onGet: (path, docs) =>
+      docs.set(path, {
+        runId: 'x',
+        itemId: 'open-home',
+        notes: 'theirs',
+        result: null,
+      }),
+  });
+  click(h, 'open-home', 'pass');
+  await settle();
+  assert.deepEqual(
+    h.writes.map((w) => w.op),
+    ['update', 'update'],
+  );
+  const d = h.docs.get(h.path('open-home'));
+  assert.equal(d.notes, 'theirs');
+  assert.equal(d.result, 'pass');
+});
+
+test('invalid_argument on a doc that exists is a real error, never a set', async () => {
+  const e = { code: 'invalid_argument' };
+  const h = await boot({ plan: [{ error: e }, { error: e }] });
+  h.remote('open-home', { result: null, notes: 'keep' });
+  click(h, 'open-home', 'pass');
+  await settle();
+  assert.deepEqual(
+    h.writes.map((w) => w.op),
+    ['update', 'update'],
+  );
+  assert.equal(h.stamp('open-home').textContent, 'Not saved');
+  assert.equal(h.docs.get(h.path('open-home')).notes, 'keep');
+});
+
+test('a patch the logic refuses stamps the reason and writes nothing', async () => {
+  const h = await boot();
+  assert.equal(await h.api.write('open-home', 'type', 'bogus'), false);
+  assert.match(h.stamp('open-home').textContent, /^Not saved: unknown type/);
+  assert.equal(h.writes.length, 0);
+});
+
+test('a rejected result click reverts with a notice', async () => {
+  const h = await boot({ failWith: { code: 'resource_exhausted' } });
+  click(h, 'open-home', 'pass');
+  await settle();
+  assert.equal(h.btn('open-home', 'pass').attrs['aria-pressed'], 'false');
+  assert.equal(h.ids.legend.textContent, '0 of 5 done');
+  assert.match(h.ids.notice.textContent, /put back/);
+  assert.equal(
+    h.stamp('open-home').textContent,
+    'Not saved: storage limit reached',
+  );
+});
+
+test('a lock stops the load timer and keeps its notice', async () => {
+  const h = await boot({ failWith: { code: 'revoked' } });
+  click(h, 'open-home', 'pass');
+  await settle();
+  await h.advance(10000);
+  assert.match(h.ids.notice.textContent, /turned off/);
+});
+
+test('a retried subscribe re-arms the load timer; a server snapshot clears it', async () => {
+  const h = await boot();
+  h.t.err({ code: 'unavailable' });
+  await h.advance(1000);
+  assert.equal(h.t.subs, 2);
+  await h.advance(10000);
+  assert.match(h.ids.notice.textContent, /Still loading/);
+  h.emit(false);
+  assert.equal(h.ids.notice.hidden, true);
+});
+
+test('two quick picks on one doc: the first fails, the second decides', async () => {
+  const g = gate();
+  const h = await boot({
+    plan: [{ wait: g.wait, error: { code: 'resource_exhausted' } }],
+  });
+  click(h, 'open-home', 'pass');
+  click(h, 'open-home', 'issue');
+  await settle();
+  g.go();
+  await settle();
+  assert.equal(h.btn('open-home', 'issue').attrs['aria-pressed'], 'true');
+  assert.equal(h.btn('open-home', 'pass').attrs['aria-pressed'], 'false');
+  assert.equal(h.docs.get(h.path('open-home')).result, 'issue');
+});
+
+test('two quick picks that both fail go back to the confirmed state', async () => {
+  const g = gate();
+  const e = { code: 'resource_exhausted' };
+  const h = await boot({ plan: [{ wait: g.wait, error: e }, { error: e }] });
+  h.remote('open-home', { result: 'fail' });
+  click(h, 'open-home', 'pass');
+  click(h, 'open-home', 'skip');
+  await settle();
+  g.go();
+  await settle();
+  assert.equal(h.btn('open-home', 'fail').attrs['aria-pressed'], 'true');
+  assert.equal(h.btn('open-home', 'skip').attrs['aria-pressed'], 'false');
+});
+
+test('a snapshot that arrives mid-write does not revert the button', async () => {
+  const g = gate();
+  const h = await boot({ plan: [{ wait: g.wait }] });
+  click(h, 'open-home', 'pass');
+  await settle();
+  h.emit(true);
+  h.emit(false);
+  assert.equal(h.btn('open-home', 'pass').attrs['aria-pressed'], 'true');
+  assert.equal(h.ids.legend.textContent, '1 of 5 done');
+  g.go();
+  await settle();
+  assert.equal(h.btn('open-home', 'pass').attrs['aria-pressed'], 'true');
+});
+
+test('a snapshot redraws only the docs that changed', async () => {
+  const h = await boot();
+  h.remote('open-home', { result: 'pass' });
+  h.btn('open-home', 'pass').attrs['aria-pressed'] = 'sentinel';
+  h.ids.legend.textContent = 'sentinel';
+  h.emit();
+  assert.equal(h.btn('open-home', 'pass').attrs['aria-pressed'], 'sentinel');
+  assert.equal(h.ids.legend.textContent, 'sentinel');
+  h.remote('open-home', { result: 'fail' });
+  assert.equal(h.btn('open-home', 'pass').attrs['aria-pressed'], 'false');
+  assert.equal(h.btn('open-home', 'fail').attrs['aria-pressed'], 'true');
+});
+
+test('a failed subscription makes the page read-only and keeps typed text', async () => {
+  const h = await boot();
+  const ta = h.notes('open-home');
+  ta.value = 'draft';
+  fire(ta, 'input');
+  h.t.err({ code: 'internal' });
+  assert.equal(h.btn('open-home', 'pass').disabled, true);
+  assert.match(h.ids.notice.textContent, /read-only/);
+  assert.equal(ta.value, 'draft');
+  const h2 = await boot();
+  h2.t.err({ code: 'unavailable' });
+  await h2.advance(1000);
+  assert.equal(h2.btn('open-home', 'pass').disabled, false);
+  h2.t.err({ code: 'unavailable' });
+  assert.equal(h2.btn('open-home', 'pass').disabled, true);
+});
+
+test('notes typed while read-only stay pending and say Not saved', async () => {
+  const h = await boot({ dbNull: true });
+  const ta = h.notes('open-home');
+  ta.value = 'kept';
+  fire(ta, 'input');
+  await h.advance(800);
+  assert.equal(h.writes.length, 0);
+  assert.equal(
+    h.stamp('open-home').textContent,
+    'Not saved: this page is read-only',
+  );
+  assert.equal(ta.value, 'kept');
 });
