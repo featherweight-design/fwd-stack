@@ -23,6 +23,7 @@
     inflight: 0,
   };
   const confirmed = new Map(); // item id -> last doc the db confirmed (a snapshot or our own write)
+  const stale = new Set(); // ids whose textarea was kept over a newer saved value
   const busy = new Map(); // item id -> writes queued or running for that doc
   const busyN = (id) => busy.get(id) || 0;
   const ui = new Map(); // item id -> { card, btn, notes, stamp }
@@ -211,14 +212,14 @@
       u.btn[k].setAttribute('aria-pressed', String(r === k)),
     );
     u.card.className = 'item' + (r ? ' is-' + r : '');
-    if (
-      doc &&
-      typeof doc.notes === 'string' &&
-      !pending.has(id) &&
-      u.notes !== document.activeElement &&
-      u.notes.value !== doc.notes
-    )
-      u.notes.value = doc.notes;
+    if (doc && typeof doc.notes === 'string' && u.notes.value !== doc.notes) {
+      if (pending.has(id) || u.notes === document.activeElement)
+        stale.add(id); // skipped now; a later snapshot redraws it even if the doc is unchanged
+      else {
+        u.notes.value = doc.notes;
+        stale.delete(id);
+      }
+    }
   }
 
   async function pick(id, clicked) {
@@ -389,7 +390,7 @@
         state.results.delete(id);
         confirmed.delete(id);
       }
-      if (sig(doc) !== before) changed.push(id);
+      if (sig(doc) !== before || stale.has(id)) changed.push(id);
     });
     changed.forEach(refreshItem);
     refreshHeader();

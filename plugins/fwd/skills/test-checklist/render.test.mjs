@@ -430,7 +430,11 @@ test('notes save runs on focusout', async () => {
   fire(ta, 'input');
   fire(ta, 'focusout');
   await settle();
-  assert.equal(h.writes.length, 1);
+  // The doc is missing, so the field-level update is followed by the skeleton set.
+  assert.deepEqual(
+    h.writes.map((w) => w.op),
+    ['update', 'set'],
+  );
   assert.deepEqual(Object.keys(h.writes[0].data).sort(), [
     'notes',
     'updatedAt',
@@ -610,14 +614,14 @@ test('two quick picks that both fail go back to the confirmed state', async () =
   const g = gate();
   const e = { code: 'resource_exhausted' };
   const h = await boot({ plan: [{ wait: g.wait, error: e }, { error: e }] });
-  h.remote('open-home', { result: 'fail' });
+  h.remote('open-home', { result: 'skip' });
   click(h, 'open-home', 'pass');
-  click(h, 'open-home', 'skip');
+  click(h, 'open-home', 'issue');
   await settle();
   g.go();
   await settle();
-  assert.equal(h.btn('open-home', 'fail').attrs['aria-pressed'], 'true');
-  assert.equal(h.btn('open-home', 'skip').attrs['aria-pressed'], 'false');
+  assert.equal(h.btn('open-home', 'skip').attrs['aria-pressed'], 'true');
+  assert.equal(h.btn('open-home', 'issue').attrs['aria-pressed'], 'false');
 });
 
 test('a snapshot that arrives mid-write does not revert the button', async () => {
@@ -642,9 +646,9 @@ test('a snapshot redraws only the docs that changed', async () => {
   h.emit();
   assert.equal(h.btn('open-home', 'pass').attrs['aria-pressed'], 'sentinel');
   assert.equal(h.ids.legend.textContent, 'sentinel');
-  h.remote('open-home', { result: 'fail' });
+  h.remote('open-home', { result: 'skip' });
   assert.equal(h.btn('open-home', 'pass').attrs['aria-pressed'], 'false');
-  assert.equal(h.btn('open-home', 'fail').attrs['aria-pressed'], 'true');
+  assert.equal(h.btn('open-home', 'skip').attrs['aria-pressed'], 'true');
 });
 
 test('a failed subscription makes the page read-only and keeps typed text', async () => {
