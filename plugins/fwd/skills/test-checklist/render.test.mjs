@@ -254,6 +254,7 @@ async function boot({
   dbNull = false,
   failWith = null,
   plan = [],
+  sumPlan = [], // the same, for writes to summary docs, so result-write plans stay exact
   onGet = null,
   runId = '',
   seed = [],
@@ -328,7 +329,11 @@ async function boot({
         });
         if ((active[path] = (active[path] || 0) + 1) > 1) overlap.push(path);
         try {
-          await step();
+          if (path.startsWith('summary/')) {
+            const b = sumPlan.shift();
+            if (b && b.wait) await b.wait;
+            if (b && b.error) throw b.error;
+          } else await step();
           docs.set(path, { ...data });
         } finally {
           active[path] -= 1;
@@ -1009,6 +1014,7 @@ test('retestOf is sent again when the first write failed', async () => {
 
 test('an item that is not carried over gets no retestOf', async () => {
   const h = await boot({ runId: RUN, seed: retestSeed() });
+  h.remote('open-home', { result: 'pass' }); // write-note needs it, so it is not blocked
   h.remote('write-note', { result: null });
   click(h, 'write-note', 'pass');
   await settle();
@@ -1408,7 +1414,7 @@ test('summary writes are serialised', async () => {
   const h = await boot({
     runId: RUN,
     seed: [[`results/${RUN}:open-home`, { runId: RUN, itemId: 'open-home' }]],
-    plan: [null, { wait: g.wait }],
+    sumPlan: [{ wait: g.wait }],
   });
   h.emit();
   click(h, 'open-home', 'pass');
@@ -1452,7 +1458,7 @@ test('a summary that cannot be saved says so and is not retried in a loop', asyn
   const h = await boot({
     runId: RUN,
     seed: [[`results/${RUN}:open-home`, { runId: RUN, itemId: 'open-home' }]],
-    plan: [null, { error: { code: 'resource_exhausted' } }],
+    sumPlan: [{ error: { code: 'resource_exhausted' } }],
   });
   h.emit();
   click(h, 'open-home', 'pass');
@@ -1599,7 +1605,7 @@ test('an issue with no type writes a summary with a null type', async () => {
   h.remote('open-home', { result: 'issue' });
   await settle();
   assert.equal(sumWrites(h).length, 1);
-  assert.deepEqual(sumWrites(h)[0].data.issues, [
+  assert.deepEqual(JSON.parse(JSON.stringify(sumWrites(h)[0].data.issues)), [
     { itemId: 'open-home', type: null, env: 'staging' },
   ]);
 });
@@ -1613,7 +1619,7 @@ test('a failed summary write is retried twice, then offers a Retry button', asyn
   const h = await boot({
     runId: RUN,
     seed: seedHome,
-    plan: [null, { error: e }, { error: e }, { error: e }, { error: e }],
+    sumPlan: [{ error: e }, { error: e }, { error: e }, { error: e }],
   });
   h.emit();
   click(h, 'open-home', 'pass');
@@ -1636,7 +1642,7 @@ test('a transient summary failure is retried and clears the message', async () =
   const h = await boot({
     runId: RUN,
     seed: seedHome,
-    plan: [null, { error: { code: 'internal' } }],
+    sumPlan: [{ error: { code: 'internal' } }],
   });
   h.emit();
   click(h, 'open-home', 'pass');
