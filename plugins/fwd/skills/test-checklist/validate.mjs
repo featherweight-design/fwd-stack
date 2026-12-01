@@ -12,21 +12,35 @@ import { parseArgs } from 'node:util';
 import { isMain } from '../../lib/is-main.mjs';
 import { checkConfig, checkList } from './schema.mjs';
 
-// `/notes/[id]`, `/notes/:id`, `/notes/{id}` and `/files/[...path]` all compare as `:param`.
+// Compares as Next.js app-router paths do: `/notes/[id]`, `[[...slug]]`, `:id` and `{id}` all
+// become `:param`; route groups `(marketing)` and `@slot` folders are not part of the URL; an
+// intercepting prefix `(.)`, `(..)` or `(...)` is dropped from its segment.
 export function normalizeRoute(route) {
   let path = String(route)
     .trim()
     .replace(/^[a-z][a-z0-9+.-]*:\/\/[^/]*/i, '');
   path = path.replace(/[?#].*$/, '');
-  path = path
+  const segs = path
     .split('/')
+    .map((seg) => seg.replace(/^(\(\.{1,3}\))+/, ''))
+    .filter((seg) => !/^\(.+\)$/.test(seg) && !seg.startsWith('@'))
     .map((seg) =>
-      /^(\[\.{0,3}[^\]]+\]|:[^/]+|\{[^}]+\})$/.test(seg) ? ':param' : seg,
-    )
-    .join('/');
-  path = path.replace(/\/+/g, '/');
+      /^(\[\[?\.{0,3}[^\]]+\]\]?|:[^/]+|\{[^}]+\})$/.test(seg) ? ':param' : seg,
+    );
+  path = segs.join('/').replace(/\/+/g, '/');
   if (path.length > 1) path = path.replace(/\/$/, '');
   return path.startsWith('/') ? path : `/${path}`;
+}
+
+// A concrete path (`/notes/abc123`) covers a param route (`/notes/:param`): segment by segment,
+// equal or either side a param.
+export function routeMatches(a, b) {
+  const x = normalizeRoute(a).split('/');
+  const y = normalizeRoute(b).split('/');
+  return (
+    x.length === y.length &&
+    x.every((seg, i) => seg === y[i] || seg === ':param' || y[i] === ':param')
+  );
 }
 
 const itemsOf = (list) => list.sections.flatMap((s) => s.items);
@@ -67,16 +81,19 @@ export function validateList(list, opts = {}) {
   const warnings = [];
   const items = itemsOf(list);
 
-  const covered = new Set(
-    items.flatMap((it) => Object.values(it.where).map(normalizeRoute)),
-  );
+  // A route is covered by a `where` entry for any environment, not only the section default.
+  const covered = items.flatMap((it) => Object.values(it.where));
   for (const route of routes)
-    if (!covered.has(normalizeRoute(route)))
+    if (!covered.some((path) => routeMatches(path, route)))
       errors.push(`route ${route} has no item`);
 
   for (const feature of features) {
-    const needle = feature.toLowerCase();
-    if (!items.some((it) => textOf(it).toLowerCase().includes(needle)))
+    // Whole word or phrase, any case: `share` must not be satisfied by `shared`.
+    const needle = new RegExp(
+      `(?<![\\w])${feature.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w])`,
+      'i',
+    );
+    if (!items.some((it) => needle.test(textOf(it))))
       errors.push(`feature ${feature} has no item`);
   }
 

@@ -6,7 +6,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { normalizeRoute, validateList } from './validate.mjs';
+import { normalizeRoute, routeMatches, validateList } from './validate.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const fx = (name) => join(here, 'fixtures', name);
@@ -51,6 +51,41 @@ test('normalises route params', () => {
   const l = base();
   find(l, 'open-note').where = { staging: '/notes/:id' };
   assert.deepEqual(run(l).errors, []);
+});
+
+test('normalises optional catch-alls, route groups, slots and intercepting prefixes', () => {
+  assert.equal(normalizeRoute('/docs/[[...slug]]'), '/docs/:param');
+  assert.equal(normalizeRoute('/(marketing)/pricing'), '/pricing');
+  assert.equal(normalizeRoute('/@modal/notes/[id]'), '/notes/:param');
+  assert.equal(normalizeRoute('/notes/(.)photo/[id]'), '/notes/photo/:param');
+  assert.equal(normalizeRoute('/(..)(..)photo'), '/photo');
+});
+
+test('a concrete path covers a param route, segment by segment', () => {
+  assert.equal(routeMatches('/notes/abc123', '/notes/[id]'), true);
+  assert.equal(routeMatches('/notes/abc123', '/notes'), false);
+  assert.equal(routeMatches('/notes/abc123/edit', '/notes/[id]'), false);
+  assert.equal(routeMatches('/notes/abc123', '/tasks/[id]'), false);
+  const l = base();
+  find(l, 'open-note').where = { staging: '/notes/abc123' };
+  assert.deepEqual(run(l).errors, []);
+});
+
+test('a route covered only by a non-default environment where entry counts', () => {
+  const l = base();
+  find(l, 'open-settings').where = { production: '/settings' };
+  assert.deepEqual(run(l).errors, []);
+});
+
+test('feature coverage matches a whole word or phrase, not a substring', () => {
+  const { errors } = run(base(), {
+    ...opts,
+    features: ['share', 'Turn on sharing', 'a.c'],
+  });
+  assert.deepEqual(errors, [
+    'feature share has no item',
+    'feature a.c has no item',
+  ]);
 });
 
 test('fails when a feature has no item', () => {
@@ -111,16 +146,12 @@ test('fails when a required item comes later in the list', () => {
   );
 });
 
-test('fails on an unknown environment key', () => {
+test('fails on a where key that is not a configured environment', () => {
   const l = base();
   find(l, 'open-home').where = { staging: '/', prod: '/' };
-  // the list schema reports it first: prod is not any section defaultEnv
-  assert.match(run(l).errors.join(), /"prod" is not an environment label/);
-  const m = base();
-  m.sections[1].defaultEnv = 'production';
-  find(m, 'open-settings').where = { production: '/settings' };
-  const { errors } = run(m, { ...opts, environments: ['staging'] });
-  assert.match(errors.join(), /"production" is not one of the environments/);
+  assert.deepEqual(run(l).errors, [
+    'item open-home where key "prod" is not one of the environments (staging, production)',
+  ]);
 });
 
 test('warns on an empty section', () => {

@@ -28,11 +28,13 @@ export function checkConfig(cfg) {
   if (!Array.isArray(cfg.environments) || cfg.environments.length === 0)
     errors.push('config: environments must be a non-empty array');
   else
-    cfg.environments.forEach((e, i) => {
+    cfg.environments.forEach((e, i, all) => {
       if (!isObject(e))
         return errors.push(`config: environments[${i}] must be an object`);
       if (!isText(e.label))
         errors.push(`config: environments[${i}] needs a label`);
+      else if (all.findIndex((o) => isObject(o) && o.label === e.label) !== i)
+        errors.push(`config: duplicate environment label ${e.label}`);
       if (!isText(e.baseUrl))
         errors.push(`config: environments[${i}] needs a baseUrl`);
     });
@@ -59,8 +61,8 @@ export function checkConfig(cfg) {
   return errors;
 }
 
-// Environment labels a list can use: the `defaultEnv` of its sections. The config's own labels
-// are checked by validate.mjs, which knows them.
+// `where` keys are only checked to be non-empty here: the list carries no environment labels of
+// its own. validate.mjs checks them against the config's environments.
 export function checkList(list) {
   if (!isObject(list)) return ['list: must be an object'];
   const errors = [];
@@ -76,12 +78,6 @@ export function checkList(list) {
     errors.push('list: sections must be an array');
     return errors;
   }
-  const envs = new Set(
-    list.sections
-      .filter(isObject)
-      .map((s) => s.defaultEnv)
-      .filter((e) => isText(e)),
-  );
   const seen = new Set();
   const sectionIds = new Set();
   list.sections.forEach((s, si) => {
@@ -134,10 +130,8 @@ export function checkList(list) {
         errors.push(`${where}: where must map an environment label to a path`);
       else
         for (const [k, v] of Object.entries(it.where)) {
-          if (!envs.has(k))
-            errors.push(
-              `${where}: where key ${JSON.stringify(k)} is not an environment label in the list`,
-            );
+          if (!isText(k))
+            errors.push(`${where}: where has an empty environment key`);
           if (!isText(v)) errors.push(`${where}: where.${k} must be a path`);
         }
     });
@@ -148,7 +142,8 @@ export function checkList(list) {
 export function checkResult(doc) {
   if (!isObject(doc)) return ['result: must be an object'];
   const errors = [];
-  if (!isText(doc.runId)) errors.push('result: runId is required');
+  if (typeof doc.runId !== 'string' || !RUN_ID_RE.test(doc.runId))
+    errors.push(`result: runId must match ${RUN_ID_RE}`);
   if (typeof doc.itemId !== 'string' || !ID_RE.test(doc.itemId))
     errors.push('result: itemId does not match the id pattern');
   if (doc.result !== null && !RESULTS.includes(doc.result))
@@ -172,8 +167,13 @@ export function checkResult(doc) {
       if (!isText(doc.fixed.at)) errors.push('result: fixed.at is required');
     }
   }
-  if (doc.retestOf !== null && !isText(doc.retestOf))
-    errors.push('result: retestOf must be null or a run id');
+  if (
+    doc.retestOf !== null &&
+    (typeof doc.retestOf !== 'string' || !RUN_ID_RE.test(doc.retestOf))
+  )
+    errors.push(
+      'result: retestOf must be null or a run id (r-yyyymmdd-hhmm-xxxx)',
+    );
   if (!isText(doc.updatedAt)) errors.push('result: updatedAt is required');
   return errors;
 }
@@ -191,18 +191,23 @@ export function checkRun(doc) {
   return errors;
 }
 
-export function checkSummary(doc) {
+// With `list` (the drafted list), counts keys must be real section ids and issue itemIds real
+// item ids. Without it those two checks are skipped.
+export function checkSummary(doc, list) {
   if (!isObject(doc)) return ['summary: must be an object'];
   const errors = [];
   if (!isText(doc.runId)) errors.push('summary: runId is required');
   if (!isObject(doc.counts)) errors.push('summary: counts must be an object');
   else
-    for (const [id, c] of Object.entries(doc.counts))
-      for (const k of ['pass', 'issue', 'skip', 'todo'])
-        if (!isObject(c) || !Number.isInteger(c[k]) || c[k] < 0)
-          errors.push(
-            `summary: counts.${id}.${k} must be a non-negative integer`,
-          );
+    for (const [id, c] of Object.entries(doc.counts)) {
+      if (!isObject(c)) errors.push(`summary: counts.${id} must be an object`);
+      else
+        for (const k of ['pass', 'issue', 'skip', 'todo'])
+          if (!Number.isInteger(c[k]) || c[k] < 0)
+            errors.push(
+              `summary: counts.${id}.${k} must be a non-negative integer`,
+            );
+    }
   if (!Array.isArray(doc.issues))
     errors.push('summary: issues must be an array');
   else
@@ -218,5 +223,22 @@ export function checkSummary(doc) {
         );
     });
   if (!isText(doc.updatedAt)) errors.push('summary: updatedAt is required');
+  if (isObject(list) && Array.isArray(list.sections)) {
+    const sections = list.sections.filter(isObject);
+    const sectionIds = new Set(sections.map((s) => s.id));
+    const itemIds = new Set(
+      sections
+        .flatMap((s) => (Array.isArray(s.items) ? s.items : []))
+        .map((i) => i?.id),
+    );
+    if (isObject(doc.counts))
+      for (const id of Object.keys(doc.counts))
+        if (!sectionIds.has(id))
+          errors.push(`summary: counts key ${id} is not a section id`);
+    if (Array.isArray(doc.issues))
+      for (const x of doc.issues)
+        if (isObject(x) && !itemIds.has(x.itemId))
+          errors.push(`summary: issue ${x.itemId} is not an item id`);
+  }
   return errors;
 }

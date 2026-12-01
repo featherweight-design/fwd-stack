@@ -98,9 +98,13 @@ test('checkList rejects an unknown tag', () => {
   );
 });
 
-test('checkList rejects where keys that are not environment labels in the list', () => {
-  const errors = checkList(list([item({ where: { nowhere: '/' } })]));
-  assert.match(errors.join(), /"nowhere" is not an environment label/);
+test('checkList does not derive environment labels from defaultEnv', () => {
+  const l = list([item({ where: { production: '/' } })]);
+  assert.deepEqual(checkList(l), []);
+  assert.match(
+    checkList(list([item({ where: { '': '/' } })])).join(),
+    /empty environment key/,
+  );
 });
 
 test('checkList reports a section whose items are missing', () => {
@@ -147,6 +151,36 @@ test('checkResult accepts a colon-free item id only', () => {
   assert.match(checkResult(result({ itemId: 'a:b' })).join(), /itemId/);
 });
 
+test('checkResult requires runId and retestOf to match the run id pattern', () => {
+  assert.match(
+    checkResult(result({ runId: 'run-1' })).join(),
+    /runId must match/,
+  );
+  assert.match(
+    checkResult(result({ retestOf: 'run-1' })).join(),
+    /retestOf must be/,
+  );
+  assert.match(
+    checkResult(result({ retestOf: 'r-20261130-0900-ab12:open-home' })).join(),
+    /retestOf must be/,
+  );
+  assert.deepEqual(
+    checkResult(result({ retestOf: 'r-20261129-1700-zz99' })),
+    [],
+  );
+});
+
+test('checkConfig rejects a duplicate environment label', () => {
+  const cfg = config();
+  cfg.environments.push({
+    label: 'staging',
+    baseUrl: 'https://other.example.test',
+  });
+  const errors = checkConfig(cfg);
+  assert.equal(errors.length, 1);
+  assert.match(errors[0], /duplicate environment label staging/);
+});
+
 test('checkRun requires runId pattern', () => {
   const run = {
     runId: 'r-20261130-0900-ab12',
@@ -178,4 +212,33 @@ test('checkSummary accepts counts and issues, and rejects a bad count', () => {
     counts: { start: { pass: -1, issue: 0, skip: 0, todo: 0 } },
   };
   assert.match(checkSummary(bad).join(), /counts.start.pass/);
+});
+
+test('checkSummary reports one error per bad count, not four', () => {
+  const summary = {
+    runId: 'r-20261130-0900-ab12',
+    counts: { start: 'many', other: { pass: 0, issue: 0, skip: 0, todo: 0 } },
+    issues: [],
+    updatedAt: '2026-11-30T09:00:00Z',
+  };
+  assert.deepEqual(checkSummary(summary), [
+    'summary: counts.start must be an object',
+  ]);
+});
+
+test('checkSummary checks section and item ids only when given the list', () => {
+  const summary = {
+    runId: 'r-20261130-0900-ab12',
+    counts: {
+      start: { pass: 0, issue: 1, skip: 0, todo: 0 },
+      ghost: { pass: 0, issue: 0, skip: 0, todo: 0 },
+    },
+    issues: [{ itemId: 'no-such-item', type: 'bug', env: 'staging' }],
+    updatedAt: '2026-11-30T09:00:00Z',
+  };
+  assert.deepEqual(checkSummary(summary), []);
+  const errors = checkSummary(summary, list()).join('\n');
+  assert.match(errors, /counts key ghost is not a section id/);
+  assert.match(errors, /issue no-such-item is not an item id/);
+  assert.doesNotMatch(errors, /counts key start/);
 });

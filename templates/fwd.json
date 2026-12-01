@@ -18,26 +18,15 @@
     "baseUrl": "http://localhost:3000",
     "productionUrl": ["https://app.example.com"],
     "widths": [
-      {
-        "label": "phone",
-        "width": 390,
-        "height": 844,
-        "touch": true
-      },
-      {
-        "label": "desktop",
-        "width": 1300,
-        "height": 900
-      }
+      { "label": "phone", "width": 390, "height": 844, "touch": true },
+      { "label": "desktop", "width": 1300, "height": 900 }
     ],
     "pageScope": "main",
     "loading": ["[aria-busy=\"true\"]"],
     "inventories": "docs/inventories",
     "out": "contact-sheets",
     "packageDir": ".",
-    "aliases": {
-      "@/": "src/"
-    },
+    "aliases": { "@/": "src/" },
     "tokens": {
       "declare": ["src/styles/tokens.css"],
       "read": ["src/**/*.css"],
@@ -47,14 +36,8 @@
   },
   "testChecklist": {
     "environments": [
-      {
-        "label": "staging",
-        "baseUrl": "https://staging.example.test"
-      },
-      {
-        "label": "production",
-        "baseUrl": "https://app.example.test"
-      }
+      { "label": "staging", "baseUrl": "https://staging.example.test" },
+      { "label": "production", "baseUrl": "https://app.example.test" }
     ],
     "vocabulary": {
       "accounts": ["fresh account", "seeded account"],
@@ -64,8 +47,6 @@
     "hardware": [],
     "destructive": ["Delete account"],
     "copyGlobs": ["src/copy/*.ts"],
-    "routes": {
-      "glob": "src/app/**/page.tsx"
-    }
+    "routes": { "glob": "src/app/**/page.tsx" }
   }
 }
