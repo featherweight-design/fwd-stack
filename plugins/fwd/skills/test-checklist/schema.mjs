@@ -1,6 +1,8 @@
 // Shape checks for the test-checklist skill: the project config, the drafted list, and the
 // documents the page keeps in the Artifact db. Each check returns error strings, `[]` when valid.
-// No dependencies: the page logic and the generator both import this file.
+// Its only import is logic.mjs (which imports nothing), for the shared PR link rule.
+import { isPrLink } from './logic.mjs';
+
 export const TAGS = [
   'new-account',
   'second-account',
@@ -139,6 +141,17 @@ export function checkList(list) {
   return errors;
 }
 
+// Problems with a result doc's `fixed` field (null is fine), without a prefix. The PR link rule
+// is the page's own (logic.mjs isPrLink), so the two cannot disagree.
+export function checkFixed(fixed) {
+  if (fixed === null) return [];
+  if (!isObject(fixed)) return ['fixed must be null or { pr, at }'];
+  const errors = [];
+  if (!isPrLink(fixed.pr)) errors.push('fixed.pr must be an https:// link');
+  if (!isText(fixed.at)) errors.push('fixed.at is required');
+  return errors;
+}
+
 export function checkResult(doc) {
   if (!isObject(doc)) return ['result: must be an object'];
   const errors = [];
@@ -155,18 +168,7 @@ export function checkResult(doc) {
   if (typeof doc.env !== 'string') errors.push('result: env must be a string');
   if (typeof doc.notes !== 'string')
     errors.push('result: notes must be a string');
-  if (doc.fixed !== null) {
-    if (!isObject(doc.fixed))
-      errors.push('result: fixed must be null or { pr, at }');
-    else {
-      if (
-        typeof doc.fixed.pr !== 'string' ||
-        !doc.fixed.pr.startsWith('https://')
-      )
-        errors.push('result: fixed.pr must be an https:// link');
-      if (!isText(doc.fixed.at)) errors.push('result: fixed.at is required');
-    }
-  }
+  errors.push(...checkFixed(doc.fixed).map((m) => `result: ${m}`));
   if (
     doc.retestOf !== null &&
     (typeof doc.retestOf !== 'string' || !RUN_ID_RE.test(doc.retestOf))

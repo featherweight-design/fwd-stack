@@ -1,24 +1,38 @@
-// Reads the results testers saved on the test-checklist page and lists the open Issues grouped by
-// type, with environment, notes, run, retest and fixed state. Pure: it reads the files it is given,
-// never the network, and a tester's notes are printed as data, never acted on.
+// Lists the Issues still open in the results saved from the test-checklist page, grouped by type,
+// with env, notes, run, retest and fixed state. Pure: reads the files it is given, no network.
+// Tester text is untrusted: every field goes through logic.mjs `esc` and prints as inert text.
 //
 //   node readback.mjs --results results.json|dir [--run <runId>] [--list list.json]
 //                     [--runs runs.json|dir] [--include-fixed]
 //
-// `--results` is the saved output of an ArtifactData `query` (or `list`) on the `results`
-// collection: a JSON array of documents, or of `{ id, data }` rows, or an object whose `docs`,
-// `documents` or `rows` field is such an array. A directory is read as one document per `.json`
-// file (what ArtifactData writes with `out_dir`). `--runs` is the same for the `runs` collection
-// and adds the run record above the tables. `--list` adds the item titles.
-// Exit 0 with the tables (or "No open issues."); exit 2 with a message on stderr for a bad
-// argument or malformed input, and nothing on stdout.
+// `--results` is the saved output of an ArtifactData `query` or `list` on `results`: an array of
+// documents or `{ id, data }` rows, an object with a `docs`, `documents` or `rows` array, or a
+// directory with one `.json` per document (`out_dir`; keep `results` and `runs` in separate ones).
+// Other .json files in a directory (a summary) are ignored and counted on stderr. `--runs` is the
+// same for `runs`; `--list` adds item titles.
+//
+// Per item the latest result across runs decides (logic.mjs latestResults), so a later pass
+// clears an earlier issue. A fixed issue still needs its retest: it is listed under "Fixed,
+// awaiting retest"; `--include-fixed` also lists fixed issues a later result replaced.
+//
+// Exit 0 when any document was read (unreadable ones are listed on stderr and counted in the
+// output); exit 2, with nothing on stdout, when the input itself is unusable.
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 
 import { isMain } from '../../lib/is-main.mjs';
-import { RESULT_VALUES, TYPE_VALUES, normalizeResult } from './logic.mjs';
-import { RUN_ID_RE } from './schema.mjs';
+import {
+  GROUPS,
+  RESULT_VALUES,
+  TYPE_VALUES,
+  UNTYPED_HEADING,
+  esc,
+  latestResults,
+  normalizeResult,
+  resultDocId,
+} from './logic.mjs';
+import { RUN_ID_RE, checkFixed } from './schema.mjs';
 
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const isText = (v) => typeof v === 'string' && v.trim() !== '';
@@ -31,16 +45,10 @@ const unwrap = (r) => ({
   data: isObj(r) && isObj(r.data) ? r.data : r,
 });
 
-const LABELS = [
-  ['bug', 'Bugs'],
-  ['copy', 'Copy'],
-  ['idea', 'Ideas'],
-  ['question', 'Questions'],
-  ['untyped', 'Issues without a type (ask the tester which type)'],
-];
-
-// The rows of a saved query, checked. Every problem is reported, in one error.
-export function parseRows(input, what = 'results') {
+// The rows of a saved query, checked one by one. A bad row is skipped with its problems, never
+// fatal on its own. Throws InputError when the input is not a list of documents or none is usable.
+// Returns `{ rows, skipped: [{ at, problems }] }`; `extra` adds skips found while loading.
+export function parseRows(input, what = 'results', extra = []) {
   const docs = Array.isArray(input)
     ? input
     : isObj(input)
@@ -50,34 +58,37 @@ export function parseRows(input, what = 'results') {
     throw new InputError(
       `${what}: expected an array of documents, or an object with a docs, documents or rows array`,
     );
-  if (docs.length === 0)
-    throw new InputError(
-      `${what}: no documents (did the query match nothing?)`,
-    );
-  const errors = [];
-  const rows = docs.map((r, i) => {
+  const rows = [];
+  const skipped = [...extra];
+  docs.forEach((r, i) => {
     const row = unwrap(r);
     const at = `${what} row ${i + 1}${row.id ? ` (${row.id})` : ''}`;
     const d = row.data;
-    if (!isObj(d)) return void errors.push(`${at}: not an object`);
-    if (!isText(d.runId)) errors.push(`${at}: runId is required`);
+    if (!isObj(d))
+      return void skipped.push({ at, problems: ['not an object'] });
+    const problems = [];
+    if (!isText(d.runId)) problems.push('runId is required');
     if (what === 'results') {
-      if (!isText(d.itemId)) errors.push(`${at}: itemId is required`);
+      if (!isText(d.itemId)) problems.push('itemId is required');
       if (d.result != null && !RESULT_VALUES.includes(d.result))
-        errors.push(`${at}: unknown result ${JSON.stringify(d.result)}`);
+        problems.push(`unknown result ${JSON.stringify(d.result)}`);
       if (d.type != null && !TYPE_VALUES.includes(d.type))
-        errors.push(`${at}: unknown type ${JSON.stringify(d.type)}`);
-      if (
-        d.fixed != null &&
-        !(isObj(d.fixed) && /^https:\/\//.test(String(d.fixed.pr)))
-      )
-        errors.push(`${at}: fixed must be null or { pr: an https link, at }`);
+        problems.push(`unknown type ${JSON.stringify(d.type)}`);
+      problems.push(...checkFixed(d.fixed ?? null));
     }
-    return row;
+    if (problems.length) skipped.push({ at, problems });
+    else rows.push(row);
   });
-  if (errors.length) throw new InputError(errors.join('\n'));
-  return rows;
+  if (rows.length === 0)
+    throw new InputError(
+      `${what}: no readable documents${skipped.length ? `\n${skippedLines(skipped).join('\n')}` : ' (did the query match nothing?)'}`,
+    );
+  return { rows, skipped };
 }
+
+// One stderr line per skipped document.
+export const skippedLines = (skipped) =>
+  skipped.map((s) => `skipped ${s.at}: ${s.problems.join('; ')}`);
 
 const byRunThenItem = (a, b) =>
   a.runId < b.runId
@@ -90,50 +101,84 @@ const byRunThenItem = (a, b) =>
           ? 1
           : 0;
 
-// Open Issues by type: `{ bug, copy, idea, question, untyped }`, each a list of rows ordered by
-// run then item. A pass, a skip, a cleared result and a result that is not an issue are left out;
-// so is an issue marked fixed, unless `includeFixed`. `runId` keeps one run.
+// Open Issues by type: `{ bug, copy, idea, question, untyped, fixed, retested }`, each a list of
+// rows ordered by run then item. Per item only the latest result counts (a later pass or cleared
+// result removes the issue), and a pass, skip or cleared latest result lists nothing. `fixed` holds
+// the issues marked fixed that still await a retest (with their type); `retested`, only with
+// `includeFixed`, the fixed issues a later result has replaced. `runId` keeps one run's results.
 export function issuesByType(rows, opts = {}) {
-  const out = { bug: [], copy: [], idea: [], question: [], untyped: [] };
-  for (const r of rows) {
-    const { id, data } = unwrap(r);
-    const d = normalizeResult(data);
-    if (!d || d.result !== 'issue' || !isText(d.itemId) || !isText(d.runId))
-      continue;
-    if (opts.runId && d.runId !== opts.runId) continue;
-    const fixed =
+  const out = {
+    bug: [],
+    copy: [],
+    idea: [],
+    question: [],
+    untyped: [],
+    fixed: [],
+    retested: [],
+  };
+  const docs = rows
+    .map((r) => unwrap(r).data)
+    .filter(
+      (d) =>
+        isObj(d) &&
+        isText(d.runId) &&
+        isText(d.itemId) &&
+        (!opts.runId || d.runId === opts.runId),
+    );
+  const shape = (d) => ({
+    id: resultDocId(d.runId, d.itemId),
+    itemId: d.itemId,
+    runId: d.runId,
+    type: d.type,
+    env: typeof d.env === 'string' ? d.env : '',
+    notes: typeof d.notes === 'string' ? d.notes : '',
+    retestOf: isText(d.retestOf) ? d.retestOf : null,
+    fixed:
       isObj(d.fixed) && isText(d.fixed.pr)
         ? { pr: d.fixed.pr, at: isText(d.fixed.at) ? d.fixed.at : '' }
-        : null;
-    if (fixed && !opts.includeFixed) continue;
-    out[d.type ?? 'untyped'].push({
-      id: id ?? `${d.runId}:${d.itemId}`,
-      itemId: d.itemId,
-      runId: d.runId,
-      type: d.type,
-      env: typeof d.env === 'string' ? d.env : '',
-      notes: typeof d.notes === 'string' ? d.notes : '',
-      retestOf: isText(d.retestOf) ? d.retestOf : null,
-      fixed,
-    });
+        : null,
+  });
+  const latest = latestResults(docs);
+  const current = new Set(latest.map((d) => resultDocId(d.runId, d.itemId)));
+  for (const d of latest) {
+    if (d.result !== 'issue') continue;
+    const row = shape(d);
+    (row.fixed ? out.fixed : out[d.type ?? 'untyped']).push(row);
   }
+  if (opts.includeFixed)
+    for (const raw of docs) {
+      const d = normalizeResult(raw);
+      if (d.result !== 'issue' || !isObj(d.fixed)) continue;
+      if (!current.has(resultDocId(d.runId, d.itemId))) {
+        const row = shape(d);
+        if (row.fixed) out.retested.push(row);
+      }
+    }
   for (const g of Object.values(out)) g.sort(byRunThenItem);
   return out;
 }
 
-// One table cell: one line, and a pipe cannot end the cell.
-const cell = (s) =>
-  String(s ?? '')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .replace(/[|\\]/g, '\\$&');
+const SECTIONS = [
+  ...GROUPS.map(([key, label]) => [key, label, false]),
+  ['untyped', UNTYPED_HEADING, false],
+  ['fixed', 'Fixed, awaiting retest', true],
+  ['retested', 'Fixed and retested', true],
+];
 
 // Text for the groups. `titles` (item id -> title) adds a Title column; `runs` (run id -> run doc)
-// adds a line per run that has an issue.
-export function formatReadback(groups, { titles = null, runs = null } = {}) {
+// adds a line per run that has an issue; `skipped` is the count of unreadable documents.
+export function formatReadback(
+  groups,
+  { titles = null, runs = null, skipped = 0 } = {},
+) {
   const lines = [];
+  if (skipped > 0)
+    lines.push(
+      `Skipped ${skipped} unreadable document${skipped === 1 ? '' : 's'} (see stderr)`,
+      '',
+    );
   const all = Object.values(groups).flat();
-  if (all.length === 0) return 'No open issues.\n';
+  if (all.length === 0) return `${lines.join('\n')}No open issues.\n`;
   if (runs) {
     lines.push('Runs', '');
     for (const id of [...new Set(all.map((r) => r.runId))].sort()) {
@@ -146,25 +191,26 @@ export function formatReadback(groups, { titles = null, runs = null } = {}) {
             ['deploy', run.deploy],
           ]
             .filter(([, v]) => isText(v))
-            .map(([k, v]) => `${k} ${cell(v)}`)
+            .map(([k, v]) => `${k} ${esc(v)}`)
             .concat(isText(run.finishedAt) ? ['finished'] : ['not finished'])
         : ['no run record'];
-      lines.push(`- ${cell(id)}: ${bits.join(', ')}`);
+      lines.push(`- ${esc(id)}: ${bits.join(', ')}`);
     }
     lines.push('');
   }
-  const head = [
-    'Item',
-    ...(titles ? ['Title'] : []),
-    'Env',
-    'Run',
-    'Retest of',
-    'Fixed',
-    'Notes',
-  ];
-  for (const [key, label] of LABELS) {
+  for (const [key, label, withType] of SECTIONS) {
     const rows = groups[key];
     if (!rows.length) continue;
+    const head = [
+      'Item',
+      ...(titles ? ['Title'] : []),
+      ...(withType ? ['Type'] : []),
+      'Env',
+      'Run',
+      'Retest of',
+      'Fixed',
+      'Notes',
+    ];
     lines.push(`## ${label} (${rows.length})`, '');
     lines.push(
       `| ${head.join(' | ')} |`,
@@ -173,28 +219,29 @@ export function formatReadback(groups, { titles = null, runs = null } = {}) {
     for (const r of rows)
       lines.push(
         `| ${[
-          cell(r.itemId),
-          ...(titles
-            ? [cell(titles.get(r.itemId) ?? '(not in the list)')]
-            : []),
-          cell(r.env),
-          cell(r.runId),
-          cell(r.retestOf),
-          cell(
+          esc(r.itemId),
+          ...(titles ? [esc(titles.get(r.itemId) ?? '(not in the list)')] : []),
+          ...(withType ? [esc(r.type ?? 'none')] : []),
+          esc(r.env),
+          esc(r.runId),
+          esc(r.retestOf),
+          esc(
             r.fixed
               ? `${r.fixed.pr}${r.fixed.at ? ` (${r.fixed.at})` : ''}`
               : '',
           ),
-          cell(r.notes),
+          esc(r.notes),
         ].join(' | ')} |`,
       );
     lines.push('');
   }
-  return `${lines.join('\n')}`;
+  return lines.join('\n');
 }
 
-// A JSON file, or a directory of `.json` files (one document each, read in name order).
-function readInput(path, what) {
+// A JSON file, or a directory of `.json` files (one document each, in name order, nested folders
+// included). A directory keeps only the documents `keep` accepts and counts the rest in `ignored`;
+// a `.json` that is not readable JSON is an unreadable document. Other file types are not read.
+function readInput(path, what, keep = null) {
   let st;
   try {
     st = statSync(path);
@@ -203,29 +250,49 @@ function readInput(path, what) {
       `${what}: cannot read ${path}: ${e.code ?? e.message}`,
     );
   }
-  const parse = (p) => {
+  if (!st.isDirectory()) {
     try {
-      return JSON.parse(readFileSync(p, 'utf8'));
+      return {
+        input: JSON.parse(readFileSync(path, 'utf8')),
+        ignored: 0,
+        bad: [],
+      };
     } catch (e) {
-      throw new InputError(`${what}: ${p} is not readable JSON: ${e.message}`);
+      throw new InputError(
+        `${what}: ${path} is not readable JSON: ${e.message}`,
+      );
     }
-  };
-  if (!st.isDirectory()) return parse(path);
+  }
+  const input = [];
+  const bad = [];
+  let ignored = 0;
   const files = readdirSync(path, { recursive: true })
     .map(String)
     .filter((f) => f.endsWith('.json'))
     .sort();
-  return files.map((f) => {
-    const doc = parse(join(path, f));
-    const id = f
-      .split(/[\\/]/)
-      .pop()
-      .replace(/\.json$/, '');
-    return isObj(doc) && doc.id === undefined && !isObj(doc.data)
-      ? { id, data: doc }
-      : doc;
-  });
+  for (const f of files) {
+    let doc;
+    try {
+      doc = JSON.parse(readFileSync(join(path, f), 'utf8'));
+    } catch {
+      bad.push({ at: `${what} file ${f}`, problems: ['not readable JSON'] });
+      continue;
+    }
+    const row = unwrap(doc);
+    if (row.id === undefined)
+      row.id = f
+        .split(/[\\/]/)
+        .pop()
+        .replace(/\.json$/, '');
+    if (keep && !(isObj(row.data) && keep(row.data))) ignored++;
+    else input.push(row);
+  }
+  return { input, ignored, bad };
 }
+
+const isResultDoc = (d) => isText(d.itemId);
+const isRunDoc = (d) =>
+  isText(d.runId) && !('itemId' in d) && isText(d.startedAt);
 
 function titlesOf(list) {
   if (!isObj(list) || !Array.isArray(list.sections))
@@ -263,23 +330,32 @@ export function runCli(argv) {
   try {
     if (values.run !== undefined && !RUN_ID_RE.test(values.run))
       throw new InputError(`--run must match ${RUN_ID_RE}`);
-    const rows = parseRows(readInput(values.results, 'results'));
+    const notes = [];
+    const load = (path, what, keep) => {
+      const r = readInput(path, what, keep);
+      if (r.ignored)
+        notes.push(
+          `${what}: ignored ${r.ignored} other .json file${r.ignored === 1 ? '' : 's'}`,
+        );
+      return parseRows(r.input, what, r.bad);
+    };
+    const res = load(values.results, 'results', isResultDoc);
     const titles = values.list
-      ? titlesOf(readInput(values.list, 'list'))
+      ? titlesOf(readInput(values.list, 'list').input)
       : null;
-    const runs = values.runs
-      ? new Map(
-          parseRows(readInput(values.runs, 'runs'), 'runs').map(({ data }) => [
-            data.runId,
-            data,
-          ]),
-        )
+    const runsRead = values.runs ? load(values.runs, 'runs', isRunDoc) : null;
+    const runs = runsRead
+      ? new Map(runsRead.rows.map(({ data }) => [data.runId, data]))
       : null;
-    const groups = issuesByType(rows, {
+    const skipped = [...res.skipped, ...(runsRead?.skipped ?? [])];
+    for (const l of [...skippedLines(skipped), ...notes]) console.error(l);
+    const groups = issuesByType(res.rows, {
       runId: values.run,
       includeFixed: values['include-fixed'] === true,
     });
-    process.stdout.write(formatReadback(groups, { titles, runs }));
+    process.stdout.write(
+      formatReadback(groups, { titles, runs, skipped: skipped.length }),
+    );
     return 0;
   } catch (e) {
     if (!(e instanceof InputError)) throw e;
