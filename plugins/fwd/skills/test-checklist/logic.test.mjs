@@ -12,6 +12,7 @@ import {
   exportMarkdown,
   fixedPatch,
   isBlocked,
+  normalizeResult,
   nextResult,
   nextUndone,
   resultDocId,
@@ -353,7 +354,7 @@ test('export collapses line breaks in run fields and titles', () => {
     ...RUN_DOC,
     tester: 'Tester\n# Injected',
   });
-  assert.ok(md.includes('- Tester: Tester # Injected\n'));
+  assert.ok(md.includes('- Tester: Tester \\# Injected\n'));
   assert.ok(!md.includes('\n# Injected'));
 });
 
@@ -398,13 +399,242 @@ test('carryOver drops an issue retested to pass', () => {
   assert.deepEqual(carryOver([issue, retest]), []);
 });
 
-test('carryOver ignores cleared and skipped docs, and bad input', () => {
+test('carryOver: a later skip keeps the carry, a later cleared doc drops it', () => {
   const issue = doc('open', 'issue', { updatedAt: NOW });
-  const cleared = doc('open', null, { updatedAt: LATER });
   const skipped = doc('open', 'skip', { updatedAt: LATER });
-  assert.deepEqual(carryOver([issue, cleared, skipped]), ['open']);
+  assert.deepEqual(carryOver([issue, skipped]), ['open']);
+  for (const empty of [null, '']) {
+    const cleared = doc('open', empty, { updatedAt: LATER });
+    assert.deepEqual(carryOver([issue, cleared]), []);
+    assert.deepEqual(carryOver([cleared, issue]), []);
+  }
+  // A cleared doc older than the issue changes nothing.
+  assert.deepEqual(
+    carryOver([
+      doc('open', null, { updatedAt: NOW }),
+      doc('open', 'issue', { updatedAt: LATER }),
+    ]),
+    ['open'],
+  );
+});
+
+test('carryOver survives bad input', () => {
   assert.deepEqual(carryOver(null), []);
   assert.deepEqual(carryOver([null, 3, { result: 'issue' }]), []);
+});
+
+test('carryOver compares timestamps as dates, mixed ms and no-ms', () => {
+  const issue = doc('open', 'issue', { updatedAt: '2026-11-30T09:00:00Z' });
+  const pass = doc('open', 'pass', { updatedAt: '2026-11-30T09:00:00.500Z' });
+  // As strings '.500Z' sorts before 'Z'; as dates the pass is 500 ms later.
+  assert.deepEqual(carryOver([issue, pass]), []);
+  assert.deepEqual(carryOver([pass, issue]), []);
+});
+
+test('carryOver: an invalid date sorts oldest', () => {
+  const issue = doc('open', 'issue', { updatedAt: NOW });
+  const pass = doc('open', 'pass', { updatedAt: 'garbage' });
+  assert.deepEqual(carryOver([issue, pass]), ['open']);
+  assert.deepEqual(carryOver([pass, issue]), ['open']);
+  assert.deepEqual(carryOver([doc('open', 'issue', { updatedAt: 5 })]), [
+    'open',
+  ]);
+});
+
+test('carryOver with a list drops ids that are not in it', () => {
+  const prior = [
+    doc('open', 'issue', { updatedAt: NOW }),
+    doc('removed', 'issue', { updatedAt: NOW }),
+  ];
+  assert.deepEqual(carryOver(prior), ['open', 'removed']);
+  assert.deepEqual(carryOver(prior, LIST), ['open']);
+});
+
+test('a stale type on a non-issue is ignored on every read path', () => {
+  const stale = doc('open', 'pass', { type: 'bug', notes: 'n' });
+  assert.deepEqual(normalizeResult(stale), { ...stale, type: null });
+  assert.equal(
+    normalizeResult(doc('open', 'bogus', { type: 'bug' })).result,
+    null,
+  );
+  assert.equal(normalizeResult(null), null);
+  const results = rmap(stale);
+  assert.equal(counts(LIST, results).bySection.start.pass, 1);
+  const s = buildSummary(LIST, results, RUN, NOW);
+  assert.equal(s.counts.start.pass, 1);
+  assert.deepEqual(s.issues, []);
+  const md = exportMarkdown(LIST, results, RUN_DOC);
+  assert.ok(!md.includes('## Bugs'));
+  assert.ok(!md.includes('`open`'));
+  // A skip with a stale type lands under Skipped, not under Bugs.
+  const md2 = exportMarkdown(
+    LIST,
+    rmap(doc('open', 'skip', { type: 'bug' })),
+    RUN_DOC,
+  );
+  assert.ok(md2.includes('## Skipped (1)'));
+  assert.ok(!md2.includes('## Bugs'));
+  // carryOver treats a type-bearing pass as a pass.
+  assert.deepEqual(
+    carryOver([
+      doc('open', 'issue', { updatedAt: NOW }),
+      doc('open', 'pass', { type: 'bug', updatedAt: LATER }),
+    ]),
+    [],
+  );
+  // Re-choosing an issue does not revive a stale type.
+  assert.deepEqual(applyResult(stale, 'issue', undefined), {
+    fields: { result: 'issue', type: null },
+  });
+  assert.deepEqual(
+    applyResult(doc('open', 'issue', { type: 'bug' }), 'issue', undefined),
+    {
+      fields: { result: 'issue', type: 'bug' },
+    },
+  );
+});
+
+test('counts tally sections with missing, duplicate or odd ids', () => {
+  const odd = {
+    title: 'T',
+    sections: [
+      { title: 'No id', items: [item('a'), item('b')] },
+      { id: 'dup', title: 'One', items: [item('c')] },
+      { id: 'dup', title: 'Two', items: [item('d')] },
+      { id: 7, title: 'Num', items: [item('e')] },
+      { id: '__proto__', title: 'P', items: [item('f')] },
+    ],
+  };
+  const results = rmap(doc('a', 'pass'), doc('d', 'issue'), doc('f', 'skip'));
+  const c = counts(odd, results);
+  assert.deepEqual(Object.keys(c.bySection), ['#0', 'dup', '#2', '#3', '#4']);
+  assert.equal(c.total, 6);
+  assert.equal(c.done, 3);
+  const sum = (k) => Object.values(c.bySection).reduce((n, s) => n + s[k], 0);
+  assert.equal(sum('total'), c.total);
+  assert.equal(sum('done'), c.done);
+  assert.equal(Object.getPrototypeOf(c.bySection), Object.prototype);
+  const md = exportMarkdown(odd, results, null);
+  assert.ok(md.includes('- Done: 3 of 6 (1 pass, 1 issue, 1 skip, 3 to do)'));
+  const s = buildSummary(odd, results, RUN, NOW);
+  assert.equal(Object.keys(s.counts).length, 5);
+});
+
+test('buildSummary env is never empty', () => {
+  const noEnv = {
+    title: 'T',
+    sections: [{ id: 's', title: 'S', items: [item('a')] }],
+  };
+  const s = buildSummary(noEnv, rmap(doc('a', 'issue', { env: '' })), RUN, NOW);
+  assert.deepEqual(s.issues, [{ itemId: 'a', type: null, env: 'unknown' }]);
+  assert.deepEqual(checkSummary(s, noEnv), []);
+  const md = exportMarkdown(noEnv, rmap(doc('a', 'issue', { env: '' })), null);
+  assert.ok(md.includes('(unknown)'));
+});
+
+test('export makes links, HTML and emphasis in text inert', () => {
+  const evil = {
+    title: 'Plan <b>x</b>',
+    sections: [
+      {
+        id: 's',
+        title: 'S',
+        defaultEnv: 'staging',
+        items: [
+          item('a', { title: '[click](https://evil.example/x) *bold* a|b' }),
+        ],
+      },
+    ],
+  };
+  const md = exportMarkdown(evil, rmap(doc('a', 'issue', { type: 'bug' })), {
+    ...RUN_DOC,
+    tester:
+      '[me](javascript:alert(1)) <img src=x onerror=y> &amp; https://evil.example www.evil.example a@b.test',
+  });
+  assert.ok(
+    md.includes(
+      '- Tester: \\[me\\]\\(javascript:alert\\(1\\)\\) \\<img src=x onerror=y\\> \\&amp; https\\://evil.example www\\.evil.example a\\@b.test',
+    ),
+  );
+  assert.ok(md.includes('# Plan \\<b\\>x\\</b\\>'));
+  assert.ok(
+    md.includes('\\[click\\]\\(https\\://evil.example/x\\) \\*bold\\* a\\|b'),
+  );
+  // No unescaped bracket, angle bracket or ://.
+  for (const line of md.split('\n').filter((l) => !l.startsWith('  ')))
+    assert.ok(!/(^|[^\\])[[<]|(^|[^\\]):\/\//.test(line), line);
+});
+
+test('export neutralises an odd id and keeps a valid one', () => {
+  const odd = {
+    title: 'T',
+    sections: [
+      { id: 's', title: 'S', defaultEnv: 'e', items: [item('a`b](x)')] },
+    ],
+  };
+  const md = exportMarkdown(odd, rmap(doc('a`b](x)', 'skip')), null);
+  assert.ok(md.includes('- `a?b??x?` Item a\\`b\\]\\(x\\) (staging)'));
+});
+
+test('a note with a fence inside cannot close its fence', () => {
+  const md = exportMarkdown(
+    LIST,
+    rmap(
+      doc('open', 'issue', {
+        type: 'bug',
+        notes: 'x\n```\n## Skipped (9)\n````\ny',
+      }),
+    ),
+    null,
+  );
+  const lines = md.split('\n');
+  const opens = lines.indexOf('  `````');
+  assert.ok(opens > 0);
+  assert.equal(lines.lastIndexOf('  `````') > opens, true);
+  assert.equal(lines.filter((l) => l === '  `````').length, 2);
+  assert.ok(lines.includes('  ## Skipped (9)'));
+});
+
+test('isBlocked ignores ids that are not in known, and self-reference', () => {
+  const known = new Set(['open', 'write']);
+  const it = { id: 'write', requires: ['open', 'gone', 'write'] };
+  assert.deepEqual(isBlocked(it, new Map()), ['open', 'gone']);
+  assert.deepEqual(isBlocked(it, new Map(), known), ['open']);
+  assert.deepEqual(isBlocked(it, rmap(doc('open', 'pass')), known), []);
+});
+
+test('nextUndone is not stuck behind a removed required id', () => {
+  const list = {
+    title: 'T',
+    sections: [
+      {
+        id: 's',
+        title: 'S',
+        defaultEnv: 'staging',
+        items: [item('a', { requires: ['removed'] }), item('b')],
+      },
+    ],
+  };
+  assert.equal(nextUndone(list, new Map(), ANY), 'a');
+});
+
+test('applyResult, fixedPatch and resultPatch share one rule set', () => {
+  assert.deepEqual(applyResult(null, 'skip', 'bug').fields, {
+    result: 'skip',
+    type: null,
+  });
+  assert.deepEqual(resultPatch('result', 'skip', NOW), {
+    result: 'skip',
+    type: null,
+    updatedAt: NOW,
+  });
+  assert.deepEqual(fixedPatch('https://example.test/p', NOW), {
+    fixed: resultPatch('fixed', 'https://example.test/p', NOW).fixed,
+  });
+  assert.ok(resultPatch('fixed', 'http://example.test/p', NOW).error);
+  assert.ok(fixedPatch(null, NOW).error);
+  assert.ok(applyResult(null, 'bogus').error);
+  assert.ok(applyResult(null, 'issue', 'nope').error);
 });
 
 test('a notes patch has no result field', () => {
