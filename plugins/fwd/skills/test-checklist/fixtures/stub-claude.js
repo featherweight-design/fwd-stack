@@ -7,15 +7,39 @@
   const docs = new Map();
   const saved = [];
   const subs = [];
+  // The matching docs of one collection query, in the order the spec asks for.
+  const run = (name, spec) => {
+    let r = [...docs].filter(
+      ([p, d]) => p.startsWith(name + '/') && (!spec.f || d[spec.f] === spec.v),
+    );
+    if (spec.order) {
+      const [f, dir] = spec.order;
+      r.sort(([, x], [, y]) =>
+        dir === 'desc' ? (x[f] < y[f] ? 1 : -1) : x[f] < y[f] ? -1 : 1,
+      );
+    }
+    if (spec.lim) r = r.slice(0, spec.lim);
+    return r.map(([p, d]) => ({ id: p.slice(name.length + 1), data: () => d }));
+  };
+  // The page loads its saved results only through onSnapshot, so a subscriber gets the current
+  // docs once on subscribing and again after every write, the way the real db pushes them.
+  const push = (s) =>
+    s.next({
+      metadata: { fromCache: false, hasPendingWrites: false },
+      docs: run(s.name, s.spec),
+    });
+  const changed = () => subs.forEach((s) => queueMicrotask(() => push(s)));
   const db = {
     doc: (path) => ({
       get: async () => ({ exists: docs.has(path), data: () => docs.get(path) }),
       set: async (data) => {
         docs.set(path, { ...data });
+        changed();
       },
       update: async (data) => {
         if (!docs.has(path)) throw { code: 'invalid_argument' };
         Object.assign(docs.get(path), data);
+        changed();
       },
     }),
     collection: (name) => {
@@ -23,27 +47,12 @@
         where: (f, _op, v) => q({ ...spec, f, v }),
         orderBy: (f, dir) => q({ ...spec, order: [f, dir] }),
         limit: (n) => q({ ...spec, lim: n }),
-        get: async () => {
-          let r = [...docs].filter(
-            ([p, d]) =>
-              p.startsWith(name + '/') && (!spec.f || d[spec.f] === spec.v),
-          );
-          if (spec.order) {
-            const [f, dir] = spec.order;
-            r.sort(([, x], [, y]) =>
-              dir === 'desc' ? (x[f] < y[f] ? 1 : -1) : x[f] < y[f] ? -1 : 1,
-            );
-          }
-          if (spec.lim) r = r.slice(0, spec.lim);
-          return {
-            docs: r.map(([p, d]) => ({
-              id: p.slice(name.length + 1),
-              data: () => d,
-            })),
-          };
+        get: async () => ({ docs: run(name, spec) }),
+        onSnapshot: (next, err) => {
+          const s = { name, spec, next, err };
+          subs.push(s);
+          queueMicrotask(() => push(s));
         },
-        // Recorded, never fired: the page runs on what it reads, not on pushed snapshots.
-        onSnapshot: (next, err) => subs.push({ next, err }),
       });
       return q({});
     },

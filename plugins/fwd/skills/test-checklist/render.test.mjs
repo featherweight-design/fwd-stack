@@ -411,6 +411,7 @@ async function boot({
       ctx,
     );
     ctx.claude = ctx.window.claude;
+    for (const [k, v] of seed) ctx.window.claude.__stub.docs.set(k, { ...v });
   }
   // The real extras, with one line added so tests can reach the page's own handles.
   const grab = readFileSync(
@@ -539,6 +540,27 @@ test('the shipped probe stub boots the page, takes a write and records a downloa
   await settle();
   assert.equal(h.stub.saved.length, 1);
   assert.equal(h.stub.saved[0].filename, `${RUN}.md`);
+});
+
+test('the shipped probe stub delivers saved results through onSnapshot', async () => {
+  const h = await boot({
+    stub: true,
+    runId: RUN,
+    seed: [
+      [
+        `results/${RUN}:open-home`,
+        { runId: RUN, itemId: 'open-home', result: 'pass' },
+      ],
+    ],
+  });
+  assert.equal(h.ids.legend.textContent, '1 of 5 done');
+  assert.equal(h.btn('open-home', 'pass').attrs['aria-pressed'], 'true');
+  await h.advance(10000); // the "Still loading" notice would fire here if no snapshot came
+  assert.doesNotMatch(h.ids.notice.textContent, /Still loading/);
+  h.btn('open-home', 'fail').on.click[0]();
+  await settle();
+  assert.equal(h.stub.docs.get(h.path('open-home')).result, 'fail');
+  assert.equal(h.btn('open-home', 'fail').attrs['aria-pressed'], 'true');
 });
 
 test('db null renders read-only with a notice', async () => {
