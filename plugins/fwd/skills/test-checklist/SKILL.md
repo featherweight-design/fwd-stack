@@ -19,12 +19,13 @@ guessed label, an unreachable route or a dependency loop fails before anyone is 
 never publishes. Rendering the page, publishing it and reading results back are separate steps the
 orchestrator takes after the review, and are not covered here.
 
-Scripts (run from the project root, paths below are under `~/.claude/fwd/skills/test-checklist/`):
+Scripts. Run them from the project root: `labels.mjs` reads `.claude/fwd.json` and resolves
+`copyGlobs` from the current directory (or `--cwd`).
 
 ```
-node order.mjs  --list draft.json [--previous list.json] --out list.json
-node labels.mjs --list list.json --config .claude/fwd.json [--out marked.json]
-node validate.mjs --list list.json --config .claude/fwd.json --routes routes.txt [--features features.txt]
+node ~/.claude/fwd/skills/test-checklist/order.mjs --list draft.json [--previous list.json] --out list.json
+node ~/.claude/fwd/skills/test-checklist/labels.mjs --list list.json --config .claude/fwd.json [--out marked.json]
+node ~/.claude/fwd/skills/test-checklist/validate.mjs --list list.json --config .claude/fwd.json --routes routes.txt [--features features.txt]
 ```
 
 ## What the project supplies
@@ -33,7 +34,9 @@ The `testChecklist` block in `.claude/fwd.json`:
 
 - `environments`: `[{ label, baseUrl }]`. The labels are the only keys an item's `where` may use.
 - `copyGlobs`: globs of the files that hold the app's UI strings. Every `[[Label]]` is checked
-  against string literals in these files.
+  against string literals in these files. Point them at copy-definition files (the strings
+  module), not components: JSX children and regex literals are not read, so a label that lives only
+  there comes out unverified, which is the safe direction. Globs that match no files stop the run.
 - `routes`: `{ command?, glob? }`, how to list the app's routes: a command that prints one per line,
   or a glob of route files. One of the two is required.
 - `vocabulary`: `{ accounts, preconditions }`, the names the app uses for its test accounts and
@@ -58,7 +61,7 @@ the generator sets (the route and verb, for example `GET /notes`) so regeneratio
   which switch) go in the steps, not in new tags.
 - `requires` lists ids that must pass first. A required item comes earlier in the list.
 - Every quoted UI label in `title`, `steps`, `see` or the "before you start" lines is written
-  `[[Label]]`. Unquoted prose is not checked, so quote every button, tab, menu and message.
+  `[[Label]]`, and a label never begins with `?` (that is the unverified marker). Unquoted prose is not checked, so quote every button, tab, menu and message.
 
 ## Generator steps
 

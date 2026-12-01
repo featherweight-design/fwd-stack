@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -35,8 +35,33 @@ test('ignores single brackets', () => {
   assert.deepEqual(extractLabels('items[0] and [] and [[ ]]'), []);
 });
 
-test('a marker from an earlier run yields its label again', () => {
-  assert.deepEqual(extractLabels('Tap [[?Gone]]'), ['Gone']);
+test('a label that begins with ? is kept as written and reported with a reason', () => {
+  assert.deepEqual(extractLabels('Tap [[?Gone]]'), ['?Gone']);
+  const l = base();
+  find(l, 'open-home').steps = ['Tap [[?Get started]]'];
+  const { unverified } = verifyLabels(
+    l,
+    copy('Get started', '?Get started', 'New note'),
+  );
+  assert.deepEqual(unverified, [
+    {
+      label: '?Get started',
+      itemId: 'open-home',
+      scope: 'item:open-home',
+      reason: 'a label may not begin with ?',
+    },
+  ]);
+});
+
+test('unescape guards an invalid code point and joins a line continuation', () => {
+  assert.deepEqual(extractStrings(String.raw`const a = '\u{110000}x';`), [
+    String.raw`\u{110000}x`,
+  ]);
+  assert.deepEqual(extractStrings(String.raw`const a = '\u{1F600}';`), [
+    '\u{1F600}',
+  ]);
+  assert.deepEqual(extractStrings("const a = 'one \\\ntwo';"), ['one two']);
+  assert.deepEqual(extractStrings("const a = 'one \\\r\ntwo';"), ['one two']);
 });
 
 test('loads strings from single, double and backtick literals', () => {
@@ -56,12 +81,28 @@ test('skips comments', () => {
 });
 
 test('loads strings from the fixture copy files and counts a repeat once', async () => {
-  const set = await loadCopyStrings(['fixtures/copy/*.ts'], here);
+  const { strings: set, files } = await loadCopyStrings(
+    ['fixtures/copy/*.ts'],
+    here,
+  );
+  assert.equal(files, 2);
   assert.ok(set.has('Get started'));
   assert.ok(set.has('New note'));
   assert.ok(set.has('Welcome to Pebble Notes'));
   assert.ok(!set.has('Saved x notes'));
   assert.equal([...set].filter((s) => s === 'Get started').length, 1);
+});
+
+test('loadCopyStrings skips directories and counts only files', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'copy-'));
+  mkdirSync(join(dir, 'strings.ts'));
+  writeFileSync(join(dir, 'a.ts'), "export const a = 'Hello there';");
+  const found = await loadCopyStrings(['*.ts'], dir);
+  assert.equal(found.files, 1);
+  assert.ok(found.strings.has('Hello there'));
+  const none = await loadCopyStrings(['*.md'], dir);
+  assert.equal(none.files, 0);
+  assert.equal(none.strings.size, 0);
 });
 
 test('verifies an exact label', () => {
@@ -75,7 +116,9 @@ test('verifies an exact label', () => {
 
 test('is case sensitive', () => {
   const { unverified } = verifyLabels(base(), copy('get started', 'New note'));
-  assert.deepEqual(unverified, [{ label: 'Get started', itemId: 'open-home' }]);
+  assert.deepEqual(unverified, [
+    { label: 'Get started', itemId: 'open-home', scope: 'item:open-home' },
+  ]);
 });
 
 test('collapses whitespace', () => {
@@ -91,8 +134,12 @@ test('reports the item id of an unverified label', () => {
   l.before.items = ['Find [[Missing]]'];
   const { unverified } = verifyLabels(l, copy('Get started', 'New note'));
   assert.deepEqual(unverified, [
-    { label: 'Missing', itemId: 'before' },
-    { label: 'Ghost button', itemId: 'open-settings' },
+    { label: 'Missing', itemId: 'before', scope: 'before' },
+    {
+      label: 'Ghost button',
+      itemId: 'open-settings',
+      scope: 'item:open-settings',
+    },
   ]);
 });
 
@@ -116,6 +163,21 @@ test('markUnverified prefixes with a question mark', () => {
     { label: 'New note', itemId: 'write-note' },
   ]);
   assert.deepEqual(again, marked);
+});
+
+test('a before line and an item whose id is before are kept apart', () => {
+  const l = base();
+  l.before.items = ['Find [[Missing]]'];
+  find(l, 'open-settings').id = 'before';
+  find(l, 'before').see = 'Shows [[Missing]]';
+  const { unverified } = verifyLabels(l, copy('Get started', 'New note'));
+  assert.deepEqual(
+    unverified.map((u) => u.scope),
+    ['before', 'item:before'],
+  );
+  const marked = markUnverified(l, [unverified[0]]);
+  assert.equal(marked.before.items[0], 'Find [[?Missing]]');
+  assert.equal(find(marked, 'before').see, 'Shows [[Missing]]');
 });
 
 test('CLI exits 1 on an unverified label and 0 when clean', () => {
@@ -159,4 +221,52 @@ test('CLI exits 1 on an unverified label and 0 when clean', () => {
   assert.equal(dirty.status, 1);
   assert.match(dirty.stdout, /\[\[Ghost button\]\]\s+in open-settings/);
   assert.match(readFileSync(out, 'utf8'), /\[\[\?Ghost button\]\]/);
+});
+
+test('CLI exits 2 on an unreadable file, bad JSON and globs that match nothing', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'labels-'));
+  const cfg = (name, globs) => {
+    const p = join(dir, name);
+    writeFileSync(
+      p,
+      JSON.stringify({
+        environments: [
+          { label: 'staging', baseUrl: 'https://staging.example.test' },
+        ],
+        copyGlobs: globs,
+        routes: { glob: 'src/**/page.tsx' },
+      }),
+    );
+    return p;
+  };
+  const run = (list, config) =>
+    spawnSync(
+      process.execPath,
+      [
+        join(here, 'labels.mjs'),
+        '--list',
+        list,
+        '--config',
+        config,
+        '--cwd',
+        here,
+      ],
+      { encoding: 'utf8' },
+    );
+  const good = cfg('good.json', ['fixtures/copy/*.ts']);
+  const missing = run(join(dir, 'nope.json'), good);
+  assert.equal(missing.status, 2);
+  assert.match(missing.stdout, /^error: /);
+  const bad = join(dir, 'bad.json');
+  writeFileSync(bad, '{ not json');
+  assert.equal(run(bad, good).status, 2);
+  const none = run(
+    join(here, 'fixtures', 'list.json'),
+    cfg('none.json', ['fixtures/none/*.ts']),
+  );
+  assert.equal(none.status, 2);
+  assert.match(
+    none.stdout,
+    /error: copy globs matched no files: fixtures\/none\/\*\.ts/,
+  );
 });

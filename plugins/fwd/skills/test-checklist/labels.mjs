@@ -7,9 +7,10 @@
 //
 // `--config` is a project `.claude/fwd.json` (its `testChecklist` block is used) or a bare block.
 // Globs resolve against `--cwd` (default: the current directory). Exits 1 when any label is
-// unverified; `--out` then writes the list with those labels marked.
+// unverified, 2 on a bad input (an unreadable file, or copy globs that match no files); `--out`
+// writes the list with unverified labels marked.
 import { readFileSync, writeFileSync } from 'node:fs';
-import { glob, readFile } from 'node:fs/promises';
+import { glob, readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 
@@ -19,10 +20,10 @@ import { checkConfig } from './schema.mjs';
 // Whitespace is collapsed and trimmed; case is kept.
 export const normalize = (s) => s.replace(/\s+/g, ' ').trim();
 
-// `[[Label]]` contents. A `[[?Label]]` marker from an earlier run yields its label again, so a
-// marked list can be re-verified after the copy files change.
+// `[[Label]]` contents. `[[?...]]` is the unverified marker, so a label may not begin with `?`:
+// it comes back with its `?` and verifyLabels reports it as unverified with a reason.
 export function extractLabels(text) {
-  return [...text.matchAll(/\[\[\??([^[\]]+)\]\]/g)]
+  return [...text.matchAll(/\[\[([^[\]]+)\]\]/g)]
     .map((m) => normalize(m[1]))
     .filter(Boolean);
 }
@@ -39,11 +40,14 @@ const ESCAPES = {
 
 function unescape(raw) {
   return raw.replace(
-    /\\(?:u\{([0-9a-fA-F]+)\}|u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2})|([\s\S]))/g,
-    (_, a, b, c, d) =>
-      a || b || c
-        ? String.fromCodePoint(parseInt(a ?? b ?? c, 16))
-        : (ESCAPES[d] ?? d),
+    /\\(?:(\r\n|\n)|u\{([0-9a-fA-F]+)\}|u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2})|([\s\S]))/g,
+    (whole, newline, a, b, c, d) => {
+      if (newline) return ''; // line continuation
+      const hex = a ?? b ?? c;
+      if (hex === undefined) return ESCAPES[d] ?? d;
+      const cp = parseInt(hex, 16);
+      return cp <= 0x10ffff ? String.fromCodePoint(cp) : whole;
+    },
   );
 }
 
@@ -59,7 +63,7 @@ export function extractStrings(source) {
     const q = source[i];
     let j = i + 1;
     while (j < n && source[j] !== q && source[j] !== '\n')
-      j += source[j] === '\\' ? 2 : 1;
+      j += source[j] === '\\' ? (source.startsWith('\r\n', j + 1) ? 3 : 2) : 1;
     return [source.slice(i + 1, j), j + 1];
   };
   // Reads a template literal starting at `i` (the backtick). Returns [rawBody | null, indexAfter];
@@ -115,36 +119,43 @@ export function extractStrings(source) {
   return out;
 }
 
+// Returns the strings and how many files the globs matched (directories are skipped), so a glob
+// that matches nothing is not mistaken for a copy set with no labels in it.
 export async function loadCopyStrings(globs, cwd) {
   const files = new Set();
   for (const pattern of globs)
-    for await (const f of glob(pattern, { cwd })) files.add(f);
+    for await (const f of glob(pattern, { cwd }))
+      if ((await stat(join(cwd, f))).isFile()) files.add(f);
   const strings = new Set();
   for (const f of [...files].sort())
     for (const s of extractStrings(await readFile(join(cwd, f), 'utf8')))
       if (normalize(s)) strings.add(normalize(s));
-  return strings;
+  return { strings, files: files.size };
 }
 
-// Every text field that can carry a label, with the id it is reported under. The "Before you
-// start" lines report under the id `before`.
+// Every text field that can carry a label. `scope` keeps the "Before you start" lines (`before`)
+// apart from an item whose id happens to be `before` (`item:before`); `itemId` is what is shown.
 function* textFields(list) {
   for (const [i, line] of (list.before?.items ?? []).entries())
     yield {
+      scope: 'before',
       itemId: 'before',
       get: () => line,
       set: (v) => (list.before.items[i] = v),
     };
   for (const s of list.sections)
     for (const it of s.items) {
-      yield { itemId: it.id, get: () => it.title, set: (v) => (it.title = v) };
+      const scope = `item:${it.id}`;
+      const itemId = it.id;
+      yield { scope, itemId, get: () => it.title, set: (v) => (it.title = v) };
       for (const [i] of it.steps.entries())
         yield {
-          itemId: it.id,
+          scope,
+          itemId,
           get: () => it.steps[i],
           set: (v) => (it.steps[i] = v),
         };
-      yield { itemId: it.id, get: () => it.see, set: (v) => (it.see = v) };
+      yield { scope, itemId, get: () => it.see, set: (v) => (it.see = v) };
     }
 }
 
@@ -154,10 +165,13 @@ export function verifyLabels(list, copy) {
   const seen = new Set();
   for (const f of textFields(list))
     for (const label of extractLabels(f.get())) {
-      if (copy.has(label)) verified.add(label);
-      else if (!seen.has(`${f.itemId}\0${label}`)) {
-        seen.add(`${f.itemId}\0${label}`);
-        unverified.push({ label, itemId: f.itemId });
+      const reserved = label.startsWith('?');
+      if (!reserved && copy.has(label)) verified.add(label);
+      else if (!seen.has(`${f.scope}\0${label}`)) {
+        seen.add(`${f.scope}\0${label}`);
+        const entry = { label, itemId: f.itemId, scope: f.scope };
+        if (reserved) entry.reason = 'a label may not begin with ?';
+        unverified.push(entry);
       }
     }
   return { verified: [...verified], unverified };
@@ -166,13 +180,15 @@ export function verifyLabels(list, copy) {
 // A copy of the list with each unverified `[[X]]` rewritten to `[[?X]]`; the input is not changed.
 export function markUnverified(list, unverified) {
   const marked = structuredClone(list);
-  const bad = new Set(unverified.map((u) => `${u.itemId}\0${u.label}`));
+  const bad = new Set(
+    unverified.map((u) => `${u.scope ?? `item:${u.itemId}`}\0${u.label}`),
+  );
   for (const f of textFields(marked))
     f.set(
       f
         .get()
         .replace(/\[\[([^[\]?][^[\]]*)\]\]/g, (whole, inner) =>
-          bad.has(`${f.itemId}\0${normalize(inner)}`) ? `[[?${inner}]]` : whole,
+          bad.has(`${f.scope}\0${normalize(inner)}`) ? `[[?${inner}]]` : whole,
         ),
     );
   return marked;
@@ -194,33 +210,47 @@ export async function runCli(argv) {
     );
     return 2;
   }
-  const raw = JSON.parse(readFileSync(values.config, 'utf8'));
-  const cfg = raw.testChecklist ?? raw;
-  const cfgErrors = checkConfig(cfg);
-  if (cfgErrors.length) {
-    for (const e of cfgErrors) console.log(`error: ${e}`);
-    return 1;
-  }
-  const list = JSON.parse(readFileSync(values.list, 'utf8'));
-  const copy = await loadCopyStrings(
-    cfg.copyGlobs,
-    values.cwd ?? process.cwd(),
-  );
-  const { verified, unverified } = verifyLabels(list, copy);
-  if (unverified.length === 0) {
-    console.log(`ok: ${verified.length} labels verified`);
-    return 0;
-  }
-  console.log(
-    'unverified labels (fix the label, or add its source to copyGlobs):',
-  );
-  for (const u of unverified) console.log(`  [[${u.label}]]  in ${u.itemId}`);
-  if (values.out)
-    writeFileSync(
-      values.out,
-      `${JSON.stringify(markUnverified(list, unverified), null, 2)}\n`,
+  try {
+    const raw = JSON.parse(readFileSync(values.config, 'utf8'));
+    const cfg = raw.testChecklist ?? raw;
+    const cfgErrors = checkConfig(cfg);
+    if (cfgErrors.length) {
+      for (const e of cfgErrors) console.log(`error: ${e}`);
+      return 1;
+    }
+    const list = JSON.parse(readFileSync(values.list, 'utf8'));
+    const { strings, files } = await loadCopyStrings(
+      cfg.copyGlobs,
+      values.cwd ?? process.cwd(),
     );
-  return 1;
+    if (files === 0) {
+      console.log(
+        `error: copy globs matched no files: ${cfg.copyGlobs.join(', ')}`,
+      );
+      return 2;
+    }
+    const { verified, unverified } = verifyLabels(list, strings);
+    if (unverified.length === 0) {
+      console.log(`ok: ${verified.length} labels verified`);
+      return 0;
+    }
+    console.log(
+      'unverified labels (fix the label, or add its source to copyGlobs):',
+    );
+    for (const u of unverified)
+      console.log(
+        `  [[${u.label}]]  in ${u.itemId}${u.reason ? ` (${u.reason})` : ''}`,
+      );
+    if (values.out)
+      writeFileSync(
+        values.out,
+        `${JSON.stringify(markUnverified(list, unverified), null, 2)}\n`,
+      );
+    return 1;
+  } catch (e) {
+    console.log(`error: ${e.message}`);
+    return 2;
+  }
 }
 
 if (isMain(import.meta.url))

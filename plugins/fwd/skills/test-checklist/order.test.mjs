@@ -2,6 +2,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
 import { mergeIds, orderItems } from './order.mjs';
 
 const it = (id, requires = [], extra = {}) => ({ id, requires, ...extra });
@@ -76,14 +82,6 @@ test('mergeIds never reuses a removed id', () => {
   assert.deepEqual(idsOf(merged), ['open-home', 'open-notes-2']);
 });
 
-test('mergeIds gives two new items with one drafted id different ids', () => {
-  const { list: merged } = mergeIds(
-    list(it('a', [], { key: 'k1' })),
-    list(it('x', [], { key: 'k2' }), it('x', [], { key: 'k3' })),
-  );
-  assert.deepEqual(idsOf(merged), ['x', 'x-2']);
-});
-
 test('mergeIds reports removed items', () => {
   const previous = list(
     it('open-home', [], { key: 'GET /' }),
@@ -102,4 +100,68 @@ test('mergeIds with no previous list returns the draft unchanged', () => {
   const { list: merged, removed } = mergeIds(null, draft);
   assert.deepEqual(merged, draft);
   assert.deepEqual(removed, []);
+});
+
+test('mergeIds matches a keyless draft item to the previous item with the same id', () => {
+  const previous = list(
+    it('open-home', [], { key: 'GET /' }),
+    it('legacy', ['open-home']),
+  );
+  const draft = list(
+    it('open-home', [], { key: 'GET /' }),
+    it('legacy', ['open-home']),
+  );
+  const { list: merged, removed } = mergeIds(previous, draft);
+  assert.deepEqual(idsOf(merged), ['open-home', 'legacy']);
+  assert.deepEqual(removed, []);
+});
+
+test('orderItems throws on a duplicate id and names it', () => {
+  assert.throws(
+    () => orderItems([it('a'), it('b'), it('a'), it('b'), it('b')]),
+    /duplicate ids: a, b/,
+  );
+});
+
+test('mergeIds throws on a duplicate drafted id, across sections too', () => {
+  const draft = list(it('a', [], { key: 'k1' }));
+  draft.sections.push({
+    id: 't',
+    title: 'T',
+    defaultEnv: 'staging',
+    items: [it('a', [], { key: 'k2' })],
+  });
+  const previous = list(it('z', [], { key: 'k0' }));
+  assert.throws(() => mergeIds(previous, draft), /duplicate ids: a/);
+  assert.throws(() => mergeIds(null, draft), /duplicate ids: a/);
+});
+
+test('mergeIds: the key wins when a new item reuses a previous id, and requires follow', () => {
+  const previous = list(it('a', [], { key: 'ka', title: 'Old a' }));
+  const draft = list(it('a', [], { key: 'kz' }), it('b', ['a'], { key: 'kb' }));
+  const { list: merged, removed } = mergeIds(previous, draft);
+  assert.deepEqual(idsOf(merged), ['a-2', 'b']);
+  assert.deepEqual(merged.sections[0].items[1].requires, ['a-2']);
+  assert.deepEqual(ids(removed), ['a']);
+});
+
+test('CLI prints a duplicate-id error and writes nothing', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'order-'));
+  const inPath = join(dir, 'draft.json');
+  const outPath = join(dir, 'out.json');
+  writeFileSync(inPath, JSON.stringify(list(it('a'), it('a'))));
+  const r = spawnSync(
+    process.execPath,
+    [
+      join(dirname(fileURLToPath(import.meta.url)), 'order.mjs'),
+      '--list',
+      inPath,
+      '--out',
+      outPath,
+    ],
+    { encoding: 'utf8' },
+  );
+  assert.equal(r.status, 1);
+  assert.match(r.stdout, /error: duplicate ids: a/);
+  assert.equal(existsSync(outPath), false);
 });

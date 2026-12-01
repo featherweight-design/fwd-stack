@@ -13,8 +13,21 @@ import { ID_RE } from './schema.mjs';
 
 // Stable topological order: journey order is kept, except a required item is pulled up to just
 // before the first item that needs it. Required ids not in `items` are ignored (validate.mjs
-// reports them). Throws on a cycle, naming the ids on it.
+// reports them). Throws on a cycle, or on a duplicate id, naming the ids.
+export function duplicateIds(items) {
+  const seen = new Set();
+  const dup = new Set();
+  for (const it of items) (seen.has(it.id) ? dup : seen).add(it.id);
+  return [...dup];
+}
+
+function assertUnique(items) {
+  const dup = duplicateIds(items);
+  if (dup.length) throw new Error(`duplicate ids: ${dup.join(', ')}`);
+}
+
 export function orderItems(items) {
+  assertUnique(items);
   const byId = new Map(items.map((it) => [it.id, it]));
   const done = new Set();
   const path = [];
@@ -45,17 +58,22 @@ const slug = (s) =>
     .replace(/-+$/, '');
 
 // Items are matched by `key` (the generator sets one per item, for example route plus verb). A
-// matched item keeps its previous id. An unmatched draft item is new: it keeps the id it was
+// draft item with no `key` is matched to the previous item with the same id instead, so an old
+// list or a hand-written item is never reported removed. The key wins: a draft item with a key
+// that matches nothing is new even when it reuses a previous id, and gets a fresh one. Throws on a
+// duplicate drafted id. A matched item keeps its previous id. An unmatched draft item is new: it keeps the id it was
 // drafted with, or a slug of its title, unless that id was ever used (by a previous item, kept or
 // removed) or is already taken, in which case a numeric suffix makes it fresh. Returns the merged
 // list and the previous items that no draft item matched.
 export function mergeIds(previous, draft) {
   const merged = structuredClone(draft);
+  assertUnique(merged.sections.flatMap((s) => s.items));
   if (!previous) return { list: merged, removed: [] };
   const prevItems = previous.sections.flatMap((s) => s.items);
   const byKey = new Map();
   for (const it of prevItems)
     if (it.key !== undefined && !byKey.has(it.key)) byKey.set(it.key, it);
+  const byId = new Map(prevItems.map((it) => [it.id, it]));
   const matched = new Set();
   const taken = new Set(prevItems.map((it) => it.id));
   const used = new Set();
@@ -70,16 +88,21 @@ export function mergeIds(previous, draft) {
   const drafted = new Map(); // drafted id -> final id
   const finalId = new Map(); // item -> final id
   const kept = new Set();
-  for (const it of items) {
-    const old = it.key !== undefined ? byKey.get(it.key) : undefined;
-    if (old && !matched.has(old.id)) {
-      matched.add(old.id);
-      used.add(old.id);
-      kept.add(it);
+  const oldOf = new Map();
+  // Keyed items claim their previous item first; keyless ones then match by id.
+  for (const byKeyed of [true, false])
+    for (const it of items) {
+      if ((it.key !== undefined) !== byKeyed) continue;
+      const old = byKeyed ? byKey.get(it.key) : byId.get(it.id);
+      if (old && !matched.has(old.id)) {
+        matched.add(old.id);
+        used.add(old.id);
+        kept.add(it);
+        oldOf.set(it, old);
+      }
     }
-  }
   for (const it of items) {
-    const old = it.key !== undefined ? byKey.get(it.key) : undefined;
+    const old = oldOf.get(it);
     const id = kept.has(it) ? old.id : fresh(it.id ?? it.title ?? '');
     used.add(id);
     drafted.set(it.id, id);
