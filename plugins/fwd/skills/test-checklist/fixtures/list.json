@@ -1,0 +1,74 @@
+{
+  "title": "Pebble Notes checklist",
+  "before": { "title": "Before you start", "items": ["Use a fresh account"] },
+  "sections": [
+    {
+      "id": "start",
+      "title": "Start",
+      "defaultEnv": "staging",
+      "items": [
+        {
+          "id": "open-home",
+          "title": "Open the home page",
+          "steps": ["Open the home page", "Tap [[Get started]]"],
+          "where": { "staging": "https://staging.example.test/" },
+          "see": "The welcome screen",
+          "tags": ["new-account", "phone"],
+          "requires": []
+        },
+        {
+          "id": "write-note",
+          "title": "Write a note",
+          "steps": ["Open the notes list", "Tap [[New note]] and type a line"],
+          "where": { "staging": "/notes" },
+          "see": "The note appears in the list",
+          "tags": [],
+          "requires": ["open-home"]
+        },
+        {
+          "id": "open-note",
+          "title": "Open a note and share it",
+          "steps": ["Open the first note", "Turn on sharing"],
+          "where": { "staging": "/notes/[id]" },
+          "see": "A share link",
+          "tags": ["behind-switch"],
+          "requires": ["write-note"]
+        }
+      ]
+    },
+    {
+      "id": "settings",
+      "title": "Settings",
+      "defaultEnv": "staging",
+      "items": [
+        {
+          "id": "open-settings",
+          "title": "Open settings",
+          "steps": ["Open settings"],
+          "where": { "staging": "/settings" },
+          "see": "The settings page",
+          "tags": [],
+          "requires": []
+        }
+      ]
+    },
+    {
+      "id": "danger",
+      "title": "Delete things",
+      "note": "These steps remove data.",
+      "destructive": true,
+      "defaultEnv": "staging",
+      "items": [
+        {
+          "id": "delete-account",
+          "title": "Delete the account",
+          "steps": ["Open the delete page", "Confirm"],
+          "where": { "staging": "/settings/delete-account" },
+          "see": "You are signed out",
+          "tags": ["destructive", "needs-data"],
+          "requires": ["open-settings"]
+        }
+      ]
+    }
+  ]
+}
