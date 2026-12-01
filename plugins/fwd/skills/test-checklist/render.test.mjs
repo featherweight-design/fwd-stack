@@ -528,7 +528,10 @@ test('item text with markup renders as text', async () => {
 
 test('the shipped probe stub boots the page, takes a write and records a download', async () => {
   const h = await boot({ stub: true, runId: RUN });
-  assert.equal(h.ids.notice.hidden, true);
+  // Not read-only: no lock notice text, and the result buttons are live. (The fake DOM starts
+  // every node with hidden false, so the notice's own flag says nothing before the page sets it.)
+  assert.equal(h.ids.notice.textContent, '');
+  assert.equal(h.btn('open-home', 'pass').disabled, false);
   h.btn('open-home', 'pass').on.click[0]();
   await settle();
   assert.equal(h.stub.docs.get(h.path('open-home')).result, 'pass');
