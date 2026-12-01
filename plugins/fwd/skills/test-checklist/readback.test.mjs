@@ -185,7 +185,7 @@ test('titles, run records and the skipped count are added when given', () => {
   });
   assert.match(out, /^Skipped 2 unreadable documents/);
   assert.match(out, /\| Sign in \|/);
-  assert.match(out, /\(not in the list\)/);
+  assert.match(out, /\\\(not in the list\\\)/);
   assert.match(out, new RegExp(`${R1}: tester T, not finished`));
   assert.match(
     formatReadback(g, { skipped: 1 }),
