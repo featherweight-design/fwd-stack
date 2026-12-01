@@ -28,7 +28,8 @@
       metadata: { fromCache: false, hasPendingWrites: false },
       docs: run(s.name, s.spec),
     });
-  const changed = () => subs.forEach((s) => queueMicrotask(() => push(s)));
+  const changed = () =>
+    subs.forEach((s) => Promise.resolve().then(() => push(s)));
   const db = {
     doc: (path) => ({
       get: async () => ({ exists: docs.has(path), data: () => docs.get(path) }),
@@ -51,7 +52,7 @@
         onSnapshot: (next, err) => {
           const s = { name, spec, next, err };
           subs.push(s);
-          queueMicrotask(() => push(s));
+          Promise.resolve().then(() => push(s));
         },
       });
       return q({});
