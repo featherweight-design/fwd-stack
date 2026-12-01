@@ -431,14 +431,17 @@ function extras(api) {
     const head = document.getElementById('quick');
     const tools = document.getElementById('tools');
     const queue = document.getElementById('queue');
-    const txt = (t) => (typeof t === 'string' ? t : '');
+    const DEVICES = ['', 'phone'];
+    const ACCOUNTS = ['', 'new-account', 'second-account'];
+    // A stored value that is not one of the options is ignored, never shown or saved again.
+    const oneOf = (v, ok) => (ok.includes(v) ? v : '');
     let view = { device: '', account: '', issuesOnly: false };
     try {
       const v = JSON.parse(localStorage.getItem('checklist.view') || 'null');
       if (v && typeof v === 'object')
         view = {
-          device: txt(v.device),
-          account: txt(v.account),
+          device: oneOf(v.device, DEVICES),
+          account: oneOf(v.account, ACCOUNTS),
           issuesOnly: v.issuesOnly === true,
         };
     } catch {
@@ -457,34 +460,40 @@ function extras(api) {
     sumMsg.setAttribute('aria-live', 'polite');
 
     // -- filters
-    const device = select(['', 'phone'], (v) =>
+    const device = select(DEVICES, (v) =>
       v ? 'Phone items only' : 'All devices',
     );
     device.setAttribute('aria-label', 'Device filter');
-    const account = select(['', 'new-account', 'second-account'], (v) =>
+    const account = select(ACCOUNTS, (v) =>
       v ? cap(v.replace('-', ' ')) : 'All accounts',
     );
     account.setAttribute('aria-label', 'Account filter');
-    setValue(device, view.device);
-    setValue(account, view.account);
-    device.addEventListener('change', () => {
-      view.device = device.value;
-      saveView();
+    device.value = view.device;
+    account.value = view.account;
+    // Applying a filter on purpose also lets the items the tester just changed drop out of view.
+    const apply = () => {
+      state.touched.clear();
       paintView();
+    };
+    device.addEventListener('change', () => {
+      view.device = oneOf(device.value, DEVICES);
+      saveView();
+      apply();
     });
     account.addEventListener('change', () => {
-      view.account = account.value;
+      view.account = oneOf(account.value, ACCOUNTS);
       saveView();
-      paintView();
+      apply();
     });
     const only = button('Issues only', 'Show issues only', () => {
       view.issuesOnly = !view.issuesOnly;
       saveView();
-      paintView();
+      apply();
     });
     const next = button('Next undone', 'Go to the next item to do', () => {
       const id = nextUndone(list, state.results, view);
       if (!id) return say(status, 'Nothing left to do in this view.');
+      apply();
       const card = ui.get(id).card;
       card.setAttribute('tabindex', '-1');
       card.scrollIntoView({ block: 'center' });
@@ -499,13 +508,19 @@ function extras(api) {
       const shown = new Set(
         visibleItems(list, view, state.results).map((i) => i.id),
       );
-      ui.forEach((u, id) => (u.card.hidden = !shown.has(id)));
+      // An item the tester just changed stays put, so a card never vanishes under their finger.
+      const vis = (id) => shown.has(id) || state.touched.has(id);
+      let n = 0;
+      ui.forEach((u, id) => {
+        u.card.hidden = !vis(id);
+        if (vis(id)) n += 1;
+      });
       secEls.forEach((sec, sid) => {
         const s = list.sections.find((x) => x.id === sid);
         sec.hidden =
-          !!s && s.items.length > 0 && !s.items.some((i) => shown.has(i.id));
+          !!s && s.items.length > 0 && !s.items.some((i) => vis(i.id));
       });
-      status.textContent = `${shown.size} of ${byId.size} items shown.`;
+      status.textContent = `${n} of ${byId.size} items shown.`;
     }
 
     // -- blocked items: unset, with a required item not yet passed
@@ -545,14 +560,18 @@ function extras(api) {
       if (!queue) return;
       const n = state.queued || (state.hasPending ? 1 : 0);
       const text = offline()
-        ? `Offline, ${n} waiting`
+        ? n
+          ? `Offline, ${n} waiting`
+          : 'Offline'
         : n
           ? `Saving ${n}`
           : state.readOnly
             ? 'Read-only'
             : 'Saved';
       queue.textContent = text;
-      queue.className = 'queue' + (offline() || state.readOnly ? ' bad' : '');
+      // Offline with everything saved is not a fault; offline with writes waiting is.
+      queue.className =
+        'queue' + ((offline() && n) || state.readOnly ? ' bad' : '');
     }
 
     // -- summary: derived from the results, written only when it changed, one write at a time
@@ -560,12 +579,27 @@ function extras(api) {
     let written = null; // the last summary the db confirmed
     let failed = null; // a summary whose write failed: not tried again until it changes or we are back online
     let ready = !db;
+    let tries = 0; // failed attempts in a row: two timed retries, then the Retry button
+    let retryTimer = 0;
+    const sumRetry = button(
+      'Retry saving summary',
+      'Retry saving the summary',
+      () => {
+        tries = 0;
+        failed = null;
+        sumRetry.hidden = true;
+        syncSummary();
+      },
+    );
+    sumRetry.hidden = true;
     async function syncSummary() {
       if (!db || !ready || state.readOnly || !state.loaded || state.queued)
         return;
       const sum = buildSummary(list, state.results, state.runId, now());
       if (sameSummary(sum, sent) || sameSummary(sum, failed)) return;
       if (!sent && counts(list, state.results).done === 0) return;
+      if (failed) tries = 0; // a different summary is a new attempt
+      clearTimeout(retryTimer);
       sent = sum;
       const key = 'summary/' + state.runId;
       enqueue(key, async () => {
@@ -573,11 +607,20 @@ function extras(api) {
           await once(() => db.doc(key).set(sum));
           written = sum;
           failed = null;
+          tries = 0;
+          sumRetry.hidden = true;
           say(sumMsg, '');
         } catch (e) {
           sent = written;
           failed = sum;
           say(sumMsg, 'Summary not saved: ' + why(e), true);
+          tries += 1;
+          if (tries <= 2)
+            retryTimer = setTimeout(() => {
+              failed = null;
+              syncSummary();
+            }, 2000 * tries);
+          else sumRetry.hidden = false;
         }
       });
     }
@@ -591,7 +634,7 @@ function extras(api) {
           ready = true;
           syncSummary();
         });
-    if (tools) tools.append(sumMsg);
+    if (tools) tools.append(sumMsg, sumRetry);
 
     // -- export
     const exportText = () => exportMarkdown(list, state.results, state.run);
@@ -612,7 +655,7 @@ function extras(api) {
           /* fall back to selecting the text */
         }
         box.value = data;
-        box.focus();
+        box.focus({ preventScroll: true });
         box.select();
         let ok = false;
         try {
@@ -620,8 +663,11 @@ function extras(api) {
         } catch {
           /* no clipboard at all */
         }
-        if (ok) say(exMsg, 'Copied');
-        else {
+        if (ok) {
+          copy.focus({ preventScroll: true });
+          say(exMsg, 'Copied');
+        } else {
+          // Only now does the text box show, selected, for the tester to copy by hand.
           box.className = 'copybox shown';
           say(exMsg, 'The text is selected below. Copy it yourself.', true);
         }
@@ -677,10 +723,19 @@ function extras(api) {
       paintView();
       byId.forEach((_, id) => paintBlocked(id));
       paintQueue();
-      // After this tick, so a write queued by the same click is counted first.
-      Promise.resolve().then(syncSummary);
+      syncSummary();
     };
-    state.onChange.push(all);
+    // A burst of changes (enqueue, completion, snapshot) repaints once, after the tick, so a
+    // write queued by the same click is counted before the summary is looked at.
+    let scheduled = false;
+    state.onChange.push(() => {
+      if (scheduled) return;
+      scheduled = true;
+      Promise.resolve().then(() => {
+        scheduled = false;
+        all();
+      });
+    });
     all();
   }
 }

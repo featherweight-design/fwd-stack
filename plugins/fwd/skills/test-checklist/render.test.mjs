@@ -227,8 +227,9 @@ class N {
   addEventListener(t, f) {
     (this.on[t] ??= []).push(f);
   }
-  focus() {
+  focus(o) {
     doc.activeElement = this;
+    this.focusOpt = o;
   }
   select() {
     this.selected = true;
@@ -412,6 +413,7 @@ async function boot({
     nav: navigator,
     overlap,
     sums,
+    store,
     win: (type) => (winOn[type] ?? []).forEach((f) => f()),
     runId: () => store['checklist.run'],
     ids,
@@ -1300,17 +1302,29 @@ test('filter state survives storage throwing', async () => {
   assert.equal(cardOf(h, 'open-home').hidden, true);
 });
 
-test('a saved view is restored, and a saved value outside the list is kept', async () => {
+test('a saved view is restored, and a stored value outside the options is ignored', async () => {
   const h = await boot({
     stored: {
-      'checklist.view': JSON.stringify({ device: 'tablet', issuesOnly: true }),
+      'checklist.view': JSON.stringify({
+        device: 'tablet',
+        account: 'second-account',
+        issuesOnly: true,
+      }),
     },
   });
-  const dev = find(h.ids.tools, (n) => n.tag === 'select')[0];
-  assert.equal(dev.value, 'tablet');
-  assert.ok(optionValues(dev).includes('tablet'));
+  const [dev, acct] = find(h.ids.tools, (n) => n.tag === 'select');
+  assert.equal(dev.value, '');
+  assert.ok(!optionValues(dev).includes('tablet'));
+  assert.equal(acct.value, 'second-account');
   assert.equal(bt(h, ISSUES).attrs['aria-pressed'], 'true');
   assert.equal(cardOf(h, 'write-note').hidden, true);
+  acct.value = '';
+  fire(acct, 'change');
+  assert.deepEqual(JSON.parse(h.store['checklist.view']), {
+    device: '',
+    account: '',
+    issuesOnly: true,
+  });
 });
 
 test('filter choices are stored for the next visit', async () => {
@@ -1346,8 +1360,10 @@ test('queue shows Offline with the pending count', async () => {
 test('queue says Saving while a snapshot still holds local writes', async () => {
   const h = await boot();
   h.emit(false, true);
+  await settle();
   assert.equal(h.ids.queue.textContent, 'Saving 1');
   h.emit(false, false);
+  await settle();
   assert.equal(h.ids.queue.textContent, 'Saved');
 });
 
@@ -1550,4 +1566,139 @@ test('every control in the header and tools has an accessible name', async () =>
   );
   assert.ok(ctl.length >= 6);
   for (const n of ctl) assert.ok(n.attrs['aria-label'] || n.textContent, n.tag);
+});
+
+test('offline with nothing waiting is neutral, not an error', async () => {
+  const h = await boot();
+  h.nav.onLine = false;
+  h.win('offline');
+  assert.equal(h.ids.queue.textContent, 'Offline');
+  assert.doesNotMatch(h.ids.queue.className, /bad/);
+});
+
+test('offline with writes waiting is shown as an error', async () => {
+  const g = gate();
+  const h = await boot({
+    runId: RUN,
+    seed: [[`results/${RUN}:open-home`, { runId: RUN, itemId: 'open-home' }]],
+    plan: [{ wait: g.wait }],
+  });
+  h.nav.onLine = false;
+  click(h, 'open-home', 'pass');
+  await settle();
+  h.win('offline');
+  assert.equal(h.ids.queue.textContent, 'Offline, 1 waiting');
+  assert.match(h.ids.queue.className, /bad/);
+  g.go();
+  await settle();
+});
+
+test('an issue with no type writes a summary with a null type', async () => {
+  const h = await boot();
+  h.emit();
+  h.remote('open-home', { result: 'issue' });
+  await settle();
+  assert.equal(sumWrites(h).length, 1);
+  assert.deepEqual(sumWrites(h)[0].data.issues, [
+    { itemId: 'open-home', type: null, env: 'staging' },
+  ]);
+});
+
+const RETRY = 'Retry saving the summary';
+const seedHome = [
+  [`results/${RUN}:open-home`, { runId: RUN, itemId: 'open-home' }],
+];
+test('a failed summary write is retried twice, then offers a Retry button', async () => {
+  const e = { code: 'internal' };
+  const h = await boot({
+    runId: RUN,
+    seed: seedHome,
+    plan: [null, { error: e }, { error: e }, { error: e }, { error: e }],
+  });
+  h.emit();
+  click(h, 'open-home', 'pass');
+  await settle();
+  assert.equal(sumWrites(h).length, 1);
+  assert.equal(bt(h, RETRY).hidden, true);
+  await h.advance(2000);
+  assert.equal(sumWrites(h).length, 2);
+  await h.advance(4000);
+  assert.equal(sumWrites(h).length, 3);
+  assert.equal(bt(h, RETRY).hidden, false);
+  await h.advance(600000);
+  assert.equal(sumWrites(h).length, 3);
+  bt(h, RETRY).on.click[0]();
+  await settle();
+  assert.equal(sumWrites(h).length, 4);
+});
+
+test('a transient summary failure is retried and clears the message', async () => {
+  const h = await boot({
+    runId: RUN,
+    seed: seedHome,
+    plan: [null, { error: { code: 'internal' } }],
+  });
+  h.emit();
+  click(h, 'open-home', 'pass');
+  await settle();
+  assert.match(h.ids.tools.textContent, /Summary not saved/);
+  await h.advance(2000);
+  assert.equal(sumWrites(h).length, 2);
+  assert.doesNotMatch(h.ids.tools.textContent, /Summary not saved/);
+  assert.deepEqual(h.overlap, []);
+});
+
+test('a burst of changes repaints once', async () => {
+  const h = await boot();
+  let n = 0;
+  const d = Object.getOwnPropertyDescriptor(N.prototype, 'textContent');
+  Object.defineProperty(h.ids.queue, 'textContent', {
+    get() {
+      return d.get.call(this);
+    },
+    set(v) {
+      n += 1;
+      d.set.call(this, v);
+    },
+  });
+  for (let i = 0; i < 10; i += 1) h.api.state.onChange.forEach((f) => f());
+  assert.equal(n, 0);
+  await settle();
+  assert.equal(n, 1);
+});
+
+test('the card being edited stays shown until the filter is applied again', async () => {
+  const h = await boot();
+  h.remote('open-home', { result: 'issue' });
+  bt(h, ISSUES).on.click[0]();
+  const pass = h.btn('open-home', 'pass');
+  pass.focus();
+  pass.on.click[0]();
+  await settle();
+  assert.equal(h.api.state.results.get('open-home').result, 'pass');
+  assert.equal(cardOf(h, 'open-home').hidden, false);
+  assert.equal(doc.activeElement, pass);
+  bt(h, ISSUES).on.click[0]();
+  bt(h, ISSUES).on.click[0]();
+  assert.equal(cardOf(h, 'open-home').hidden, true);
+});
+
+test('copy keeps focus on the button when it works and shows the box when it does not', async () => {
+  const h = await boot();
+  const copy = bt(h, 'Copy the export as Markdown');
+  const box = find(h.ids.tools, (n) => n.tag === 'textarea')[0];
+  doc.execCommand = () => true;
+  copy.focus();
+  copy.on.click[0]();
+  await settle();
+  assert.equal(box.focusOpt.preventScroll, true);
+  assert.equal(doc.activeElement, copy);
+  assert.doesNotMatch(box.className, /shown/);
+  doc.execCommand = () => {
+    throw new Error('no');
+  };
+  copy.on.click[0]();
+  await settle();
+  assert.match(box.className, /shown/);
+  assert.equal(doc.activeElement, box);
 });

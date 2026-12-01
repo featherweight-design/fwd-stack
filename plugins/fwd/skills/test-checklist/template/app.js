@@ -25,6 +25,7 @@
     loaded: false, // a server snapshot of the results has arrived
     hasPending: false, // the last snapshot said it still holds local writes
     blocked: new Set(), // extras: unset items that cannot be set yet
+    touched: new Set(), // extras: items the tester changed since a filter was last applied
     run: null, // extras: the run doc, once known
     onChange: [], // extras hooks: called after any change to results, queue or lock
     fresh: false, // no run id was stored: this load started a new one
@@ -156,6 +157,7 @@
   // the set is a few ms and is last-writer-wins, because the db has no create-if-absent.
   // unavailable retries the whole write once.
   function write(id, kind, value) {
+    state.touched.add(id);
     const reject = (why) => {
       stamp(id, 'Not saved: ' + why);
       return Promise.resolve(false);
