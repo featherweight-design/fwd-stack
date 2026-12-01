@@ -20,7 +20,14 @@
     db: null,
     results: new Map(),
     readOnly: false,
-    inflight: 0,
+    inflight: 0, // writes running
+    queued: 0, // writes waiting or running, for any doc
+    loaded: false, // a server snapshot of the results has arrived
+    hasPending: false, // the last snapshot said it still holds local writes
+    blocked: new Set(), // extras: unset items that cannot be set yet
+    touched: new Set(), // extras: items the tester changed since a filter was last applied
+    run: null, // extras: the run doc, once known
+    onChange: [], // extras hooks: called after any change to results, queue or lock
     fresh: false, // no run id was stored: this load started a new one
     afterItem: [], // extras hooks: called with an item id after it is drawn
     patchExtra: null, // extras hook: async (id, kind, patch) => fields added to a write's patch
@@ -31,6 +38,7 @@
   const busyN = (id) => busy.get(id) || 0;
   const ui = new Map(); // item id -> { card, btn, notes, stamp }
   const pills = new Map(); // section id -> count element
+  const secEls = new Map(); // section id -> section element
   const pending = new Map(); // item id -> { timer }: notes typed and not yet saved
   const chains = new Map(); // item id -> last write, so one write runs at a time per doc
   const code = (e) => (e && e.code) || '';
@@ -105,6 +113,7 @@
       u.notes.readOnly = true;
     });
     byId.forEach((_, id) => state.afterItem.forEach((f) => f(id)));
+    state.onChange.forEach((f) => f());
   }
   function fail(id, e) {
     const c = code(e);
@@ -121,13 +130,17 @@
   // own errors. The key is an item id for this run's doc, or any other string for another doc.
   function enqueue(key, job) {
     busy.set(key, busyN(key) + 1);
+    state.queued += 1;
+    state.onChange.forEach((f) => f());
     const next = (chains.get(key) || Promise.resolve()).then(async () => {
       state.inflight += 1;
       try {
         return await job();
       } finally {
         state.inflight -= 1;
+        state.queued -= 1;
         busy.set(key, busyN(key) - 1);
+        state.onChange.forEach((f) => f());
       }
     });
     chains.set(
@@ -144,6 +157,7 @@
   // the set is a few ms and is last-writer-wins, because the db has no create-if-absent.
   // unavailable retries the whole write once.
   function write(id, kind, value) {
+    state.touched.add(id);
     const reject = (why) => {
       stamp(id, 'Not saved: ' + why);
       return Promise.resolve(false);
@@ -208,6 +222,7 @@
   }
 
   function refreshHeader() {
+    state.onChange.forEach((f) => f());
     const c = counts(list, state.results);
     const sig = JSON.stringify(c);
     if (sig === headerSig) return;
@@ -263,6 +278,8 @@
   }
 
   function pick(id, clicked) {
+    if (state.blocked.has(id))
+      return stamp(id, 'Not saved: the items it needs must pass first');
     const prev = state.results.get(id);
     const cur = normalizeResult(prev);
     const next = nextResult(cur ? cur.result : null, clicked);
@@ -372,6 +389,7 @@
     sections.forEach((s, si) => {
       const sec = el('section', 'sec' + (s.destructive ? ' danger' : ''));
       sec.id = 'sec-' + s.id;
+      secEls.set(s.id, sec);
       const h = el('h2', '', `${si + 1}. ${s.title}`);
       if (s.destructive) h.append(el('span', 'badge', 'Removes data'));
       sec.append(h);
@@ -398,9 +416,11 @@
   function onSnap(snap) {
     if (!snap.metadata || !snap.metadata.fromCache) {
       clearTimeout(loadTimer);
+      state.loaded = true;
       if (loadingNotice) clearNotice('load');
       loadingNotice = false;
     }
+    state.hasPending = !!(snap.metadata && snap.metadata.hasPendingWrites);
     const server = new Map();
     (snap.docs || []).forEach((d) => {
       const data = d.data();
@@ -482,6 +502,7 @@
     edit,
     enqueue,
     confirmed,
+    secEls,
     refreshItem,
     refreshHeader,
   });

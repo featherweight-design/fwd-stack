@@ -1,12 +1,13 @@
 /* exported extras */
-// Run record, issue type, per-item environment and retest. app.js calls this once after the page
+/* global claude */
+// Filters, blocked items, queue indicator, summary, export, run record, issue type, per-item
+// environment and retest. app.js calls this once after the page
 // is built, with its own handles. Every write is field-level through resultPatch; the item
 // writes go through app.js's per-doc queue (`edit`, `enqueue`); the run doc has its own
 // one-at-a-time guard. Every dynamic string reaches the page through textContent.
 function extras(api) {
-  const { list, state, ui, byId, el, edit, enqueue, confirmed } = api;
+  const { list, state, ui, byId, el, edit, enqueue, confirmed, secEls } = api;
   const panel = document.getElementById('run');
-  if (!state.db || !panel) return;
   const db = state.db;
   const now = () => new Date().toISOString();
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -70,6 +71,15 @@ function extras(api) {
     });
     return s;
   }
+  // A value outside the known options (saved earlier, or from another device) is added, never blanked.
+  function setValue(sel, v) {
+    if (![...sel.children].some((o) => o.value === v)) {
+      const o = el('option', '', v);
+      o.value = v;
+      sel.append(o);
+    }
+    sel.value = v;
+  }
   function button(text, name, onClick) {
     const b = el('button', 'btn', text);
     b.type = 'button';
@@ -77,6 +87,10 @@ function extras(api) {
     b.addEventListener('click', onClick);
     return b;
   }
+
+  // The view needs no db: filters, blocked items, export and the indicator work read-only too.
+  viewFeatures();
+  if (!db || !panel) return;
 
   let run = null;
   const top = el('div');
@@ -196,12 +210,7 @@ function extras(api) {
       p.tb[t].disabled = state.readOnly;
     });
     const env = (raw && raw.env) || byId.get(id).s.defaultEnv;
-    if (![...p.env.children].some((o) => o.value === env)) {
-      const o = el('option', '', env);
-      o.value = env;
-      p.env.append(o);
-    }
-    p.env.value = env;
+    setValue(p.env, env);
     p.env.disabled = state.readOnly;
     p.open.disabled = state.readOnly;
     p.save.disabled = state.readOnly;
@@ -283,7 +292,7 @@ function extras(api) {
         const at = now();
         try {
           await once(() => runRef().update({ finishedAt: at }));
-          run = { ...run, finishedAt: at };
+          run = state.run = { ...run, finishedAt: at };
           drawRun();
         } catch (e) {
           say(msg, 'Not saved: ' + why(e), true);
@@ -296,7 +305,7 @@ function extras(api) {
   }
 
   function adopt(doc) {
-    run = doc;
+    run = state.run = doc;
     drawRun();
     if (run.retestFrom) {
       wantRetest();
@@ -415,4 +424,318 @@ function extras(api) {
     drawStart(runs);
   }
   init();
+
+  // ---- view: filters, blocked items, queue, summary, export -----------------------------------
+  function viewFeatures() {
+    const known = new Set(byId.keys());
+    const head = document.getElementById('quick');
+    const tools = document.getElementById('tools');
+    const queue = document.getElementById('queue');
+    const DEVICES = ['', 'phone'];
+    const ACCOUNTS = ['', 'new-account', 'second-account'];
+    // A stored value that is not one of the options is ignored, never shown or saved again.
+    const oneOf = (v, ok) => (ok.includes(v) ? v : '');
+    let view = { device: '', account: '', issuesOnly: false };
+    try {
+      const v = JSON.parse(localStorage.getItem('checklist.view') || 'null');
+      if (v && typeof v === 'object')
+        view = {
+          device: oneOf(v.device, DEVICES),
+          account: oneOf(v.account, ACCOUNTS),
+          issuesOnly: v.issuesOnly === true,
+        };
+    } catch {
+      /* storage blocked or unreadable: the default view */
+    }
+    const saveView = () => {
+      try {
+        localStorage.setItem('checklist.view', JSON.stringify(view));
+      } catch {
+        /* the view just is not remembered */
+      }
+    };
+    const status = el('p', 'muted');
+    status.setAttribute('aria-live', 'polite');
+    const sumMsg = el('p', 'stamp');
+    sumMsg.setAttribute('aria-live', 'polite');
+
+    // -- filters
+    const device = select(DEVICES, (v) =>
+      v ? 'Phone items only' : 'All devices',
+    );
+    device.setAttribute('aria-label', 'Device filter');
+    const account = select(ACCOUNTS, (v) =>
+      v ? cap(v.replace('-', ' ')) : 'All accounts',
+    );
+    account.setAttribute('aria-label', 'Account filter');
+    device.value = view.device;
+    account.value = view.account;
+    // Applying a filter on purpose also lets the items the tester just changed drop out of view.
+    const apply = () => {
+      state.touched.clear();
+      paintView();
+    };
+    device.addEventListener('change', () => {
+      view.device = oneOf(device.value, DEVICES);
+      saveView();
+      apply();
+    });
+    account.addEventListener('change', () => {
+      view.account = oneOf(account.value, ACCOUNTS);
+      saveView();
+      apply();
+    });
+    const only = button('Issues only', 'Show issues only', () => {
+      view.issuesOnly = !view.issuesOnly;
+      saveView();
+      apply();
+    });
+    const next = button('Next undone', 'Go to the next item to do', () => {
+      const id = nextUndone(list, state.results, view);
+      if (!id) return say(status, 'Nothing left to do in this view.');
+      apply();
+      const card = ui.get(id).card;
+      card.setAttribute('tabindex', '-1');
+      card.scrollIntoView({ block: 'center' });
+      card.focus();
+    });
+    if (head) head.append(only, next);
+    if (tools)
+      tools.append(field('Device', device), field('Account', account), status);
+
+    function paintView() {
+      only.setAttribute('aria-pressed', String(view.issuesOnly));
+      const shown = new Set(
+        visibleItems(list, view, state.results).map((i) => i.id),
+      );
+      // An item the tester just changed stays put, so a card never vanishes under their finger.
+      const vis = (id) => shown.has(id) || state.touched.has(id);
+      let n = 0;
+      ui.forEach((u, id) => {
+        u.card.hidden = !vis(id);
+        if (vis(id)) n += 1;
+      });
+      secEls.forEach((sec, sid) => {
+        const s = list.sections.find((x) => x.id === sid);
+        sec.hidden =
+          !!s && s.items.length > 0 && !s.items.some((i) => vis(i.id));
+      });
+      status.textContent = `${n} of ${byId.size} items shown.`;
+    }
+
+    // -- blocked items: unset, with a required item not yet passed
+    const needs = new Map();
+    ui.forEach((u, id) => {
+      const p = el('p', 'needs');
+      needs.set(id, p);
+      u.extra.append(p);
+    });
+    function paintBlocked(id) {
+      const u = ui.get(id);
+      const need = isBlocked(byId.get(id).it, state.results, known);
+      const cur = normalizeResult(state.results.get(id));
+      const blocked = need.length > 0 && !(cur && cur.result); // a set result can still be cleared
+      if (blocked) state.blocked.add(id);
+      else state.blocked.delete(id);
+      needs.get(id).textContent = blocked
+        ? `Needs ${need.join(', ')} first`
+        : '';
+      u.card.className =
+        u.card.className.replace(' is-blocked', '') +
+        (blocked ? ' is-blocked' : '');
+      RESULT_VALUES.forEach((k) => {
+        u.btn[k].disabled = state.readOnly || blocked;
+        u.btn[k].setAttribute(
+          'aria-disabled',
+          String(state.readOnly || blocked),
+        );
+      });
+    }
+    state.afterItem.push(paintBlocked);
+
+    // -- queue indicator: never hidden, so a pending write is always visible
+    const offline = () =>
+      typeof navigator !== 'undefined' && navigator.onLine === false;
+    function paintQueue() {
+      if (!queue) return;
+      const n = state.queued || (state.hasPending ? 1 : 0);
+      const text = offline()
+        ? n
+          ? `Offline, ${n} waiting`
+          : 'Offline'
+        : n
+          ? `Saving ${n}`
+          : state.readOnly
+            ? 'Read-only'
+            : 'Saved';
+      queue.textContent = text;
+      // Offline with everything saved is not a fault; offline with writes waiting is.
+      queue.className =
+        'queue' + ((offline() && n) || state.readOnly ? ' bad' : '');
+    }
+
+    // -- summary: derived from the results, written only when it changed, one write at a time
+    let sent = null; // the last summary written or queued
+    let written = null; // the last summary the db confirmed
+    let failed = null; // a summary whose write failed: not tried again until it changes or we are back online
+    let ready = !db;
+    let tries = 0; // failed attempts in a row: two timed retries, then the Retry button
+    let retryTimer = 0;
+    const sumRetry = button(
+      'Retry saving summary',
+      'Retry saving the summary',
+      () => {
+        tries = 0;
+        failed = null;
+        sumRetry.hidden = true;
+        syncSummary();
+      },
+    );
+    sumRetry.hidden = true;
+    async function syncSummary() {
+      if (!db || !ready || state.readOnly || !state.loaded || state.queued)
+        return;
+      const sum = buildSummary(list, state.results, state.runId, now());
+      if (sameSummary(sum, sent) || sameSummary(sum, failed)) return;
+      if (!sent && counts(list, state.results).done === 0) return;
+      if (failed) tries = 0; // a different summary is a new attempt
+      clearTimeout(retryTimer);
+      sent = sum;
+      const key = 'summary/' + state.runId;
+      enqueue(key, async () => {
+        try {
+          await once(() => db.doc(key).set(sum));
+          written = sum;
+          failed = null;
+          tries = 0;
+          sumRetry.hidden = true;
+          say(sumMsg, '');
+        } catch (e) {
+          sent = written;
+          failed = sum;
+          say(sumMsg, 'Summary not saved: ' + why(e), true);
+          tries += 1;
+          if (tries <= 2)
+            retryTimer = setTimeout(() => {
+              failed = null;
+              syncSummary();
+            }, 2000 * tries);
+          else sumRetry.hidden = false;
+        }
+      });
+    }
+    if (db)
+      once(() => db.doc('summary/' + state.runId).get())
+        .then((s) => {
+          if (s.exists) sent = written = s.data();
+        })
+        .catch(() => {})
+        .then(() => {
+          ready = true;
+          syncSummary();
+        });
+    if (tools) tools.append(sumMsg, sumRetry);
+
+    // -- export
+    const exportText = () => exportMarkdown(list, state.results, state.run);
+    const exMsg = el('p', 'stamp');
+    exMsg.setAttribute('aria-live', 'polite');
+    const box = el('textarea', 'copybox');
+    box.readOnly = true;
+    box.setAttribute('aria-label', 'Export text');
+    const copy = button(
+      'Copy export',
+      'Copy the export as Markdown',
+      async () => {
+        const data = exportText();
+        try {
+          await navigator.clipboard.writeText(data);
+          return say(exMsg, 'Copied');
+        } catch {
+          /* fall back to selecting the text */
+        }
+        box.value = data;
+        box.focus({ preventScroll: true });
+        box.select();
+        let ok = false;
+        try {
+          ok = document.execCommand('copy');
+        } catch {
+          /* no clipboard at all */
+        }
+        if (ok) {
+          copy.focus({ preventScroll: true });
+          say(exMsg, 'Copied');
+        } else {
+          // Only now does the text box show, selected, for the tester to copy by hand.
+          box.className = 'copybox shown';
+          say(exMsg, 'The text is selected below. Copy it yourself.', true);
+        }
+      },
+    );
+    const dl = button(
+      'Download export',
+      'Download the export as a file',
+      () => {
+        // save() is called straight from the click, with nothing awaited before it.
+        const ns = dl.ns;
+        ns.save({ filename: `${state.runId}.md`, data: exportText() }).then(
+          () => say(exMsg, 'Saved'),
+          (e) => {
+            const c = (e && e.code) || '';
+            if (c === 'declined') return say(exMsg, ''); // the tester said no: say nothing, never retry
+            if (c === 'rate_limited')
+              return say(exMsg, 'Wait a moment, then try again.', true);
+            if (
+              [
+                'unavailable',
+                'host_unavailable',
+                'not_granted',
+                'capability_disabled',
+                'capability_removed',
+              ].includes(c)
+            )
+              dl.hidden = true;
+            say(exMsg, 'The download could not be saved.', true);
+          },
+        );
+      },
+    );
+    dl.hidden = true;
+    if (tools) tools.append(copy, dl, exMsg, box);
+    (async () => {
+      try {
+        dl.ns =
+          typeof claude === 'undefined' ? null : await claude.use('downloads');
+      } catch {
+        dl.ns = null;
+      }
+      dl.hidden = !dl.ns;
+    })();
+
+    window.addEventListener('offline', paintQueue);
+    window.addEventListener('online', () => {
+      failed = null; // a summary that failed while offline is tried again
+      paintQueue();
+      Promise.resolve().then(syncSummary);
+    });
+    const all = () => {
+      paintView();
+      byId.forEach((_, id) => paintBlocked(id));
+      paintQueue();
+      syncSummary();
+    };
+    // A burst of changes (enqueue, completion, snapshot) repaints once, after the tick, so a
+    // write queued by the same click is counted before the summary is looked at.
+    let scheduled = false;
+    state.onChange.push(() => {
+      if (scheduled) return;
+      scheduled = true;
+      Promise.resolve().then(() => {
+        scheduled = false;
+        all();
+      });
+    });
+    all();
+  }
 }
