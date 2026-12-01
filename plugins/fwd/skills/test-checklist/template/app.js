@@ -21,6 +21,9 @@
     results: new Map(),
     readOnly: false,
     inflight: 0,
+    fresh: false, // no run id was stored: this load started a new one
+    afterItem: [], // extras hooks: called with an item id after it is drawn
+    patchExtra: null, // extras hook: async (id, kind, patch) => fields added to a write's patch
   };
   const confirmed = new Map(); // item id -> last doc the db confirmed (a snapshot or our own write)
   const stale = new Set(); // ids whose textarea was kept over a newer saved value
@@ -75,6 +78,7 @@
     } catch {
       /* storage blocked: a fresh run id each load */
     }
+    state.fresh = true;
     const d = new Date().toISOString();
     const rand = Math.random().toString(36).slice(2, 6).padEnd(4, '0');
     const id = `r-${d.slice(0, 10).replace(/-/g, '')}-${d.slice(11, 16).replace(':', '')}-${rand}`;
@@ -100,6 +104,7 @@
       RESULT_VALUES.forEach((k) => (u.btn[k].disabled = true));
       u.notes.readOnly = true;
     });
+    byId.forEach((_, id) => state.afterItem.forEach((f) => f(id)));
   }
   function fail(id, e) {
     const c = code(e);
@@ -110,6 +115,26 @@
         ? 'Not saved: storage limit reached'
         : 'Not saved',
     );
+  }
+
+  // Runs `job` after every earlier job under the same key, one at a time. The job must catch its
+  // own errors. The key is an item id for this run's doc, or any other string for another doc.
+  function enqueue(key, job) {
+    busy.set(key, busyN(key) + 1);
+    const next = (chains.get(key) || Promise.resolve()).then(async () => {
+      state.inflight += 1;
+      try {
+        return await job();
+      } finally {
+        state.inflight -= 1;
+        busy.set(key, busyN(key) - 1);
+      }
+    });
+    chains.set(
+      key,
+      next.catch(() => {}),
+    );
+    return next;
   }
 
   // One field-level write, queued behind any earlier write to the same doc. update first, so a
@@ -148,9 +173,11 @@
       });
     };
     const run = async () => {
-      state.inflight += 1;
       stamp(id, 'Saving...');
       try {
+        // Asked when this write's turn comes, so it sees what the db confirmed before it.
+        if (state.patchExtra)
+          Object.assign(patch, await state.patchExtra(id, kind, patch));
         try {
           await once();
         } catch (e) {
@@ -175,15 +202,9 @@
       } catch (e) {
         fail(id, e);
         return false;
-      } finally {
-        state.inflight -= 1;
-        busy.set(id, busyN(id) - 1);
       }
     };
-    busy.set(id, busyN(id) + 1);
-    const next = (chains.get(id) || Promise.resolve()).then(run);
-    chains.set(id, next);
-    return next;
+    return enqueue(id, run);
   }
 
   function refreshHeader() {
@@ -220,24 +241,18 @@
         stale.delete(id);
       }
     }
+    state.afterItem.forEach((f) => f(id));
   }
 
-  async function pick(id, clicked) {
+  // An optimistic field-level change: `local` makes the new doc, write sends the patch, and a
+  // failure puts back what the db last confirmed (not the value before this change, which may
+  // itself be unconfirmed), unless a later queued write for the doc decides the state.
+  async function edit(id, kind, value, local) {
     if (state.readOnly) return;
-    const prev = state.results.get(id);
-    const cur = normalizeResult(prev);
-    const next = nextResult(cur ? cur.result : null, clicked);
-    state.results.set(id, {
-      ...prev,
-      itemId: id,
-      result: next,
-      type: next === 'issue' && cur ? cur.type : null,
-    });
+    state.results.set(id, local(state.results.get(id)));
     refreshItem(id);
     refreshHeader();
-    if (await write(id, 'result', next)) return;
-    // A later queued write for this doc decides the final state. Otherwise go back to what the
-    // db last confirmed, not to the value before this click (which may itself be unconfirmed).
+    if (await write(id, kind, value)) return;
     if (busyN(id)) return;
     const ok = confirmed.get(id);
     if (ok) state.results.set(id, ok);
@@ -245,6 +260,18 @@
     refreshItem(id);
     refreshHeader();
     say('That change could not be saved, so it was put back.', 'save');
+  }
+
+  function pick(id, clicked) {
+    const prev = state.results.get(id);
+    const cur = normalizeResult(prev);
+    const next = nextResult(cur ? cur.result : null, clicked);
+    return edit(id, 'result', next, (p) => ({
+      ...p,
+      itemId: id,
+      result: next,
+      type: next === 'issue' && cur ? cur.type : null,
+    }));
   }
 
   async function saveNotes(id) {
@@ -283,7 +310,7 @@
     it.steps.forEach((t) => steps.append(rich(el('li'), t)));
     card.append(steps);
     const where = el('p');
-    Object.entries(it.where).forEach(([env, path]) => {
+    Object.entries(it.where || {}).forEach(([env, path]) => {
       const w = el('span', 'wh');
       w.append(el('span', 'env', env), el('code', '', path));
       where.append(w);
@@ -308,7 +335,8 @@
       btn[k] = b;
       seg.append(b);
     });
-    card.append(seg);
+    const extra = el('div', 'extra');
+    card.append(seg, extra);
     const notes = el('textarea');
     notes.dataset.item = it.id;
     notes.setAttribute('aria-label', 'Notes for ' + it.title);
@@ -326,7 +354,7 @@
     st.dataset.item = it.id;
     st.setAttribute('aria-live', 'polite');
     card.append(lab, st);
-    ui.set(it.id, { card, btn, notes, stamp: st });
+    ui.set(it.id, { card, btn, notes, stamp: st, extra });
     return card;
   }
 
@@ -451,6 +479,9 @@
     el,
     rich,
     write,
+    edit,
+    enqueue,
+    confirmed,
     refreshItem,
     refreshHeader,
   });
