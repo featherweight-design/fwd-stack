@@ -274,7 +274,7 @@ Per-project keys (`.claude/fwd.json`):
 | `orchestrator.priorities`                | `boards/priorities.md` | run-project                  | The ranked work list                                                                                                  |
 | `orchestrator.rotateAt`                  | off                    | run-project, session-budget  | Optional hard context ceiling                                                                                         |
 | `featureAcceptance.*`                    | none                   | feature-acceptance, ui-probe | Tool settings; the field table is in the [`feature-acceptance` skill](plugins/fwd/skills/feature-acceptance/SKILL.md) |
-| `neon.protected`, `neon.readOnlyCompute` | `{}`                   | Neon guard hook              | Read-only branches, and the replica `run_sql` must use there                                                          |
+| `neon.protected`, `neon.readOnlyCompute` | `{}`                   | Neon guard hook              | Read-only branches, and the replica `run_sql` must use on each                                                        |
 
 Machine-wide keys (`~/.claude/fwd.json`; a project file may set them too, except `roadmap`):
 
@@ -286,6 +286,33 @@ Machine-wide keys (`~/.claude/fwd.json`; a project file may set them too, except
 | `sessionBudget.warnTokens`    | `150000` | session-budget hook          | Context size of the first warning                   |
 | `sessionBudget.compactWindow` | `300000` | session-budget, lane-context | Match the machine's `autoCompactWindow`             |
 | `neon.protected`              | `{}`     | Neon guard hook              | Branches or endpoints that are read-only everywhere |
+
+#### The Neon guard
+
+The hook denies anything but reads on a protected Neon branch or endpoint.
+
+- **Protection is by id.** A branch is protected only if its id (or name, or an endpoint or compute
+  id) is listed under `neon.protected`, so list every app's production and staging branch ids. A
+  project's own list unions with the machine's list. A call that names no branch runs on the
+  project's default branch and counts as protected.
+- **One read statement, or a replica.** `run_sql` on a protected branch is one read statement
+  (no quoting, comments, writes or non-allowlisted functions). To get database-level read-only,
+  map the branch to a read-only compute: `"neon": { "readOnlyCompute": { "br-prod-fake": "ep-ro-fake" } }`.
+  The replica rule is per branch: a mapped branch needs `compute_id` set to its replica, while a
+  protected branch with no replica allows the one-read-statement checks only (add a replica for
+  stronger isolation). While any replica is mapped, a `run_sql` that names no branch is denied (the
+  default branch's mapping is unknown), and a branch with no replica may not be paired with a
+  protected or replica compute id, or named by anything other than its `br-` id.
+- **Secret-bearing tools are denied.** Tools whose response can carry a password, token or
+  connection string (`get_connection_string`, `create_credential`, `reset_postgres_role_password`,
+  `create_branch` and similar) are denied on a protected target even though they look like reads,
+  because the response would be written into the transcript.
+
+Making scratch branches: `create_branch` with a protected parent is denied, for the reason above,
+and with no parent it targets the default branch, so it is denied too. Create scratch branches in
+the Neon console, or from an unprotected parent, then work on them by `branch_id`. An
+unprotected-parent `create_branch` response may still print a connection string into the
+transcript, so prefer the console, and never paste one.
 
 State the skills keep, such as the pre-open pass ledger, lives in the plugin's data folder
 (`~/.claude/plugins/data/fwd-fwd-stack/`), never in this repo.
