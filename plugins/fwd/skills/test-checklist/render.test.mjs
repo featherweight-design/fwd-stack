@@ -557,10 +557,10 @@ test('the shipped probe stub delivers saved results through onSnapshot', async (
   assert.equal(h.btn('open-home', 'pass').attrs['aria-pressed'], 'true');
   await h.advance(10000); // the "Still loading" notice would fire here if no snapshot came
   assert.doesNotMatch(h.ids.notice.textContent, /Still loading/);
-  h.btn('open-home', 'fail').on.click[0]();
+  h.btn('open-home', 'issue').on.click[0]();
   await settle();
-  assert.equal(h.stub.docs.get(h.path('open-home')).result, 'fail');
-  assert.equal(h.btn('open-home', 'fail').attrs['aria-pressed'], 'true');
+  assert.equal(h.stub.docs.get(h.path('open-home')).result, 'issue');
+  assert.equal(h.btn('open-home', 'issue').attrs['aria-pressed'], 'true');
 });
 
 test('db null renders read-only with a notice', async () => {
