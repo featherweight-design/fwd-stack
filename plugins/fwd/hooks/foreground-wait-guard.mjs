@@ -10,7 +10,9 @@
 //   - any `sleep` inside a `while`, `until`, `for` or `select` loop, however short;
 //   - `gh run watch`, or any gh command with `--watch` (`gh pr checks --watch`);
 //   - `tail -f`, `tail -F` or `tail --follow`;
-//   - `watch <command>`, which repeats until interrupted.
+//   - `watch <command>`, which repeats until interrupted;
+//   - a loop that runs `gh pr checks` or `gh pr view` with no `sleep` in it, which hammers the
+//     GitHub API (the GraphQL quota is shared) instead of waiting between polls.
 //
 // The command is split by secret-guard.mjs's parser (pipes, lists, newlines, subshells, `$(...)`,
 // backticks), wrappers such as `timeout`, `nohup` and `xargs` are peeled off so the command they
@@ -36,6 +38,9 @@ const LOOP_START = new Set(['while', 'until', 'for', 'select']);
 const LEADING = new Set(['if', 'then', 'else', 'elif', 'do', '!', '{', 'time']);
 const UNIT = { '': 1, s: 1, m: 60, h: 3600, d: 86400 };
 const isAssignment = (w) => /^[A-Za-z_][A-Za-z0-9_]*(\[[^\]]*\])?\+?=/.test(w);
+
+const POLL_LOOP =
+  'A loop around `gh pr checks` or `gh pr view` with no `sleep` in it hits the GitHub API as fast as it can, and the GraphQL quota is shared. Poll the REST check-runs (`gh api repos/<owner>/<repo>/commits/<sha>/check-runs`) at 60 seconds or longer, with a `sleep` inside a command run with `run_in_background`.';
 
 const BACKGROUND =
   'Run long waits with `run_in_background` on the Bash tool (or with the Monitor tool) so the user can talk to the session; the completion notification wakes you.';
@@ -115,6 +120,29 @@ function judgeWords(words, inLoop) {
   return null;
 }
 
+// True when a simple command is `gh pr checks` or `gh pr view`, once leading reserved words,
+// assignments and wrappers are peeled off.
+function isPrPoll(words) {
+  let i = 0;
+  while (
+    i < words.length &&
+    (isAssignment(words[i]) ||
+      LEADING.has(words[i]) ||
+      LOOP_START.has(words[i]))
+  )
+    i++;
+  const un = unwrap(words.slice(i));
+  const w = un.words;
+  if (un.skip || un.envDump || !w?.length || basename(w[0]) !== 'gh')
+    return false;
+  const pos = [];
+  for (let k = 1; k < w.length; k++) {
+    if (w[k] === '-R' || w[k] === '--repo') k++;
+    else if (!isOption(w[k])) pos.push(w[k]);
+  }
+  return pos[0] === 'pr' && (pos[1] === 'checks' || pos[1] === 'view');
+}
+
 function judgeSegment(seg, inLoop, depth) {
   if (runsWatch(seg.words)) return '`watch` repeats until interrupted.';
   const unwrapped = unwrap(seg.words);
@@ -152,14 +180,17 @@ function judgeSegment(seg, inLoop, depth) {
 
 function judge(command, inLoop = false, depth = 0) {
   if (depth > 8) return null;
-  let loops = 0;
+  // One flag per open loop: true once the loop has run a `gh pr checks` or `gh pr view`. A sleep
+  // in a loop is denied on its own, so a loop that closes with the flag set has no sleep.
+  const loops = [];
   for (const seg of parseCommands(command)) {
     const step = loopStep(seg.words);
-    if (step > 0) loops++;
+    if (step > 0) loops.push(false);
     // The loop's own condition (`while sleep 5`) runs on every pass, so it counts as inside.
-    const reason = judgeSegment(seg, inLoop || loops > 0, depth);
+    const reason = judgeSegment(seg, inLoop || loops.length > 0, depth);
     if (reason) return reason;
-    if (step < 0 && loops > 0) loops--;
+    if (loops.length && isPrPoll(seg.words)) loops[loops.length - 1] = true;
+    if (step < 0 && loops.length && loops.pop()) return POLL_LOOP;
   }
   return null;
 }

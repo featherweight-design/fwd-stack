@@ -4,6 +4,15 @@ import assert from 'node:assert/strict';
 
 import {
   activityNumbers,
+  BACKOFF_CAP_MS,
+  BACKOFF_FALLBACK_MS,
+  BACKOFF_PAD_MS,
+  backoffMs,
+  describeBackoff,
+  fromRestPull,
+  isRateLimit,
+  rateLimitReset,
+  restState,
   checksState,
   climb,
   describeRung,
@@ -620,4 +629,129 @@ test('climb: a dependency group keeps one ladder as members come and go', () => 
   const lone = poll([dep(11, at('19:00:00'))], first.next);
   const again = poll(members.slice(0, 2), lone.next);
   assert.deepEqual([lone.due, again.due], [[], []]);
+});
+
+test('isRateLimit reads GraphQL, REST and secondary limit messages, and nothing else', () => {
+  for (const m of [
+    'GraphQL: API rate limit already exceeded for user ID 1. (graphql)',
+    'gh: API rate limit exceeded for user ID 1. (HTTP 403)',
+    'You have exceeded a secondary rate limit. Please wait',
+    'gh: You have triggered an abuse detection mechanism (HTTP 403)',
+    '{"errors":[{"type":"RATE_LIMITED"}]}',
+  ])
+    assert.equal(isRateLimit(m), true, m);
+  for (const m of [
+    '',
+    undefined,
+    'gh: Not Found (HTTP 404)',
+    'connection reset by peer',
+    'gh: Bad credentials (HTTP 401)',
+  ])
+    assert.equal(isRateLimit(m), false, String(m));
+});
+
+test('rateLimitReset is the latest reset among the exhausted polled buckets', () => {
+  const answer = (core, graphql, search) => ({
+    resources: {
+      core: { remaining: core[0], reset: core[1] },
+      graphql: { remaining: graphql[0], reset: graphql[1] },
+      search: { remaining: search[0], reset: search[1] },
+    },
+  });
+  assert.equal(rateLimitReset(answer([0, 1000], [10, 2000], [0, 9000])), 1000);
+  assert.equal(rateLimitReset(answer([10, 1000], [0, 2000], [5, 9000])), 2000);
+  assert.equal(rateLimitReset(answer([0, 1000], [0, 2000], [5, 9000])), 2000);
+  assert.equal(rateLimitReset(answer([10, 1000], [10, 2000], [0, 9000])), null);
+  assert.equal(rateLimitReset({}), null);
+  assert.equal(rateLimitReset(null), null);
+  assert.equal(
+    rateLimitReset({ resources: { core: { remaining: 0, reset: 'soon' } } }),
+    null,
+  );
+});
+
+test('backoffMs waits for the reset plus a pad, within the floor and the cap', () => {
+  const t = 1_000_000_000_000;
+  const reset = t / 1000 + 600;
+  assert.deepEqual(backoffMs(reset, t), {
+    ms: 600_000 + BACKOFF_PAD_MS,
+    capped: false,
+  });
+  // a reset already past waits at least the floor (the poll interval)
+  assert.deepEqual(backoffMs(t / 1000 - 30, t, { floorMs: 120_000 }), {
+    ms: 120_000,
+    capped: false,
+  });
+  // a reset further away than the cap is cut to it, and says so
+  assert.deepEqual(backoffMs(t / 1000 + 4 * 3600, t), {
+    ms: BACKOFF_CAP_MS,
+    capped: true,
+  });
+  // no reset time (a secondary limit) uses the fixed wait
+  assert.deepEqual(backoffMs(null, t), {
+    ms: BACKOFF_FALLBACK_MS,
+    capped: false,
+  });
+  assert.equal(backoffMs(undefined, t).ms, BACKOFF_FALLBACK_MS);
+});
+
+test('describeBackoff says how long, why, and that it is not a failure', () => {
+  const known = describeBackoff({ ms: 600_000, capped: false }, true);
+  assert.match(known, /waiting 10m until the limit resets/);
+  assert.match(known, /Not counted as a failed poll/);
+  assert.match(
+    describeBackoff({ ms: 300_000, capped: false }, false),
+    /no reset time given/,
+  );
+  assert.match(
+    describeBackoff({ ms: BACKOFF_CAP_MS, capped: true }, true),
+    /capped/,
+  );
+});
+
+test('fromRestPull maps a REST pull request to the lean list shape', () => {
+  const rest = {
+    number: 7,
+    title: 'Bump x',
+    updated_at: '2026-12-09T10:00:00Z',
+    draft: false,
+    head: { ref: 'dependabot/x' },
+    labels: [{ name: 'dependencies', id: 1 }],
+    user: { login: 'dependabot[bot]', type: 'Bot' },
+  };
+  assert.deepEqual(fromRestPull(rest), {
+    number: 7,
+    title: 'Bump x',
+    updatedAt: '2026-12-09T10:00:00Z',
+    isDraft: false,
+    headRefName: 'dependabot/x',
+    labels: [{ name: 'dependencies' }],
+    author: { login: 'dependabot[bot]', is_bot: true },
+  });
+  const sparse = fromRestPull({
+    number: 8,
+    draft: true,
+    user: { login: 'hugh', type: 'User' },
+  });
+  assert.equal(sparse.isDraft, true);
+  assert.deepEqual(sparse.labels, []);
+  assert.equal(sparse.author.is_bot, false);
+  // the mapped shape feeds the existing logic: a dependency bot PR is grouped
+  assert.equal(
+    stalledGroups([fromRestPull(rest)], Date.parse('2026-12-09T12:00:00Z'))[0]
+      .number,
+    GROUP_KEY,
+  );
+});
+
+test('restState uses the gh vocabulary: MERGED, CLOSED, OPEN, or undefined', () => {
+  assert.equal(
+    restState({ state: 'closed', merged_at: '2026-12-09T10:00:00Z' }),
+    'MERGED',
+  );
+  assert.equal(restState({ state: 'closed', merged: true }), 'MERGED');
+  assert.equal(restState({ state: 'closed', merged_at: null }), 'CLOSED');
+  assert.equal(restState({ state: 'open' }), 'OPEN');
+  assert.equal(restState({}), undefined);
+  assert.equal(restState(null), undefined);
 });

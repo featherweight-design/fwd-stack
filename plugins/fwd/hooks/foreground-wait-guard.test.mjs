@@ -44,6 +44,14 @@ const DENY = [
     'N=10; while [ $N -gt 0 ]; do N=$((N-1)); sleep "$DELAY"; done',
     /inside a loop/,
   ],
+  // a gh pr poll loop with no sleep
+  ['until gh pr checks 5; do :; done', /no `sleep`/],
+  ['until gh pr checks 5 --required; do echo waiting; done', /no `sleep`/],
+  ['while gh pr view 5 --json state | grep -q OPEN; do :; done', /no `sleep`/],
+  ['while true; do gh pr checks 5 || break; done', /no `sleep`/],
+  ['for i in 1 2 3; do gh -R o/r pr view 5; done', /no `sleep`/],
+  ['until gh pr checks 5\ndo\n  echo hi\ndone', /no `sleep`/],
+  ["timeout 600 bash -c 'until gh pr checks 5; do :; done'", /no `sleep`/],
   // gh watchers
   ['gh pr checks 66 --watch', /--watch/],
   ['gh pr checks --watch --interval 30', /--watch/],
@@ -87,6 +95,11 @@ const ALLOW = [
   'sleep --help',
   'gh pr checks 66',
   'gh pr view 66 --json state',
+  'gh pr checks 5 && echo ok',
+  'for f in a b; do echo $f; done; gh pr checks 5',
+  'while read -r n; do echo "$n"; done < list.txt; gh pr view 5',
+  'until git diff --quiet; do git add -A; done',
+  'for n in 1 2; do gh api repos/o/r/commits/abc/check-runs; done',
   'gh run view 123 --log-failed',
   'gh run list --limit 5',
   'tail -n 50 server.log',
@@ -122,6 +135,13 @@ test('allows quick commands, short sleeps and text that only mentions a wait', (
       null,
       `expected allow: ${JSON.stringify(command)}`,
     );
+});
+
+test('the poll-loop denial names the REST check-runs and a background sleep', () => {
+  const reason = foregroundWaitDecision('until gh pr checks 5; do :; done');
+  assert.match(reason, /check-runs/);
+  assert.match(reason, /sleep/);
+  assert.match(reason, /run_in_background/);
 });
 
 test('a background call always passes', () => {

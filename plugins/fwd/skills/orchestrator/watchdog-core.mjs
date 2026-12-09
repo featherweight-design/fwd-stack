@@ -370,3 +370,84 @@ export function climb(stalled, ladder = {}, reset = [], now = Date.now()) {
 /** The lines a wake prints for a PR on a rung: the instruction for the orchestrator. */
 export const describeRung = (p) =>
   `    rung ${p.rung}: ${RUNGS[p.rung - 1].text}`;
+
+// GitHub rate limits. A limit is not a failed poll: the watchdog waits for the reset rather than
+// counting it toward the five-failure exit.
+
+/** True when an error text is a GitHub rate-limit answer (primary or secondary, GraphQL or REST). */
+export const isRateLimit = (text = '') =>
+  /rate limit|RATE_LIMIT|abuse detection|secondary limit|retry later/i.test(
+    String(text),
+  );
+
+// The `gh api rate_limit` buckets that PR polling spends.
+const POLLED = ['core', 'graphql'];
+
+/**
+ * The reset time, in epoch seconds, of the `gh api rate_limit` answer's exhausted buckets (the
+ * latest one, since the poll needs both), or null when none is exhausted or the answer is unusable.
+ */
+export function rateLimitReset(answer) {
+  const out = POLLED.map((k) => answer?.resources?.[k])
+    .filter((r) => r && r.remaining === 0 && Number.isFinite(r.reset))
+    .map((r) => r.reset);
+  return out.length ? Math.max(...out) : null;
+}
+
+export const BACKOFF_PAD_MS = 5_000;
+export const BACKOFF_CAP_MS = 65 * 60_000;
+// Used when GitHub gave no reset time (a secondary limit has none).
+export const BACKOFF_FALLBACK_MS = 5 * 60_000;
+
+/**
+ * How long to wait after a rate limit: until the reset plus a small pad, never less than
+ * `floorMs` (the poll interval) and never more than `capMs`. `resetSec` null means the reset is
+ * unknown, so the fallback applies. Returns the wait and whether the cap cut it short.
+ */
+export function backoffMs(
+  resetSec,
+  now,
+  {
+    floorMs = 0,
+    capMs = BACKOFF_CAP_MS,
+    fallbackMs = BACKOFF_FALLBACK_MS,
+  } = {},
+) {
+  const wanted =
+    resetSec === null || resetSec === undefined
+      ? fallbackMs
+      : resetSec * 1000 - now + BACKOFF_PAD_MS;
+  const ms = Math.min(capMs, Math.max(floorMs, wanted));
+  return { ms, capped: wanted > capMs };
+}
+
+/** The stderr line for a back-off, so a long silence is explained. */
+export const describeBackoff = ({ ms, capped }, known) =>
+  `watchdog: GitHub rate limit hit; waiting ${Math.ceil(ms / 60_000)}m ${
+    known
+      ? 'until the limit resets'
+      : '(no reset time given, using a fixed wait)'
+  }${capped ? ', capped, will re-check then' : ''}. Not counted as a failed poll.`;
+
+// REST shapes (`gh api repos/{owner}/{repo}/pulls`) mapped to the `gh pr list --json` shape the
+// rest of the watchdog reads, so the PR polling spends REST quota and not GraphQL.
+
+/** One REST pull request as the lean list shape. */
+export const fromRestPull = (p) => ({
+  number: p.number,
+  title: p.title,
+  updatedAt: p.updated_at,
+  isDraft: p.draft === true,
+  headRefName: p.head?.ref,
+  labels: (p.labels ?? []).map((l) => ({ name: l.name })),
+  author: {
+    login: p.user?.login,
+    is_bot: p.user?.type === 'Bot',
+  },
+});
+
+/** A REST pull request's state in the `gh pr view --json state` vocabulary. */
+export const restState = (p) =>
+  p?.merged_at || p?.merged === true
+    ? 'MERGED'
+    : (p?.state ?? '').toUpperCase() || undefined;
