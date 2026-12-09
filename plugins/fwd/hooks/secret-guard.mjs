@@ -134,10 +134,7 @@ class Parser {
           this.i += s[this.i + 2] === '>' ? 3 : 2;
           redirect = '>';
         } else {
-          // A lone `&` sends the segment it ends to the background.
-          const ended = seg;
           endSegment();
-          if (s[this.i + 1] !== '&') ended.background = true;
           this.i++;
           if (s[this.i] === '&') this.i++;
         }

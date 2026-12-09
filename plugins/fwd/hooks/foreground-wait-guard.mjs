@@ -15,8 +15,9 @@
 //     which hammers the GitHub API (the GraphQL quota is shared) instead of waiting between polls.
 //     Sending the loop to the background with `&` does not exempt it: it would spend the quota
 //     forever. Only a bounded loop passes: a `for` over a fixed list, or a `while read` /
-//     `mapfile` loop over a list. A `while read` loop fed by a pipe from `yes` is not bounded; any
-//     other endless source (`while true; do echo; done | while read ...`) is not detected.
+//     `mapfile` loop over a list. A `while read` loop fed from `yes`, by a pipe or by
+//     `done < <(yes)`, is not bounded; any other endless source (`while true; do echo; done |
+//     while read ...`, `< <(cat /dev/zero)`) is still not detected.
 //   - anything nested more than 8 shells deep (`bash -c`, `eval`) inside a loop, since the body
 //     can no longer be checked.
 //
@@ -224,7 +225,9 @@ function judge(command, inLoop = false, depth = 0, parent = { poll: false }) {
   // sleep.
   const loops = [];
   let prev = null;
-  for (const seg of parseCommands(command)) {
+  const segs = parseCommands(command);
+  for (let at = 0; at < segs.length; at++) {
+    const seg = segs[at];
     const step = loopStep(seg.words);
     if (step > 0) {
       const kind = loopWord(seg.words);
@@ -235,6 +238,8 @@ function judge(command, inLoop = false, depth = 0, parent = { poll: false }) {
         open:
           (kind === 'while' || kind === 'until') &&
           (!readsList(seg.words) || endless),
+        // A `while read` loop: bounded unless its `done` turns out to read from `< <(yes)`.
+        reads: (kind === 'while' || kind === 'until') && readsList(seg.words),
       });
     }
     prev = seg;
@@ -251,7 +256,11 @@ function judge(command, inLoop = false, depth = 0, parent = { poll: false }) {
       const l = loops.pop();
       // A redirect on `done` or a trailing `&` does not make an open loop bounded: it still polls
       // as fast as it can and spends the shared quota.
-      if (l.open && l.poll) return POLL_LOOP;
+      // `done < <(yes)`: the parser puts the substituted command right after the `done` segment.
+      const yesFed =
+        seg.redirects.some((r) => r.op === '<' && r.target === '/dev/fd/63') &&
+        basename(segs[at + 1]?.words[0] ?? '') === 'yes';
+      if ((l.open || (l.reads && yesFed)) && l.poll) return POLL_LOOP;
     }
   }
   return null;

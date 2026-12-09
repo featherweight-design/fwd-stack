@@ -76,6 +76,11 @@ const DENY = [
   ['while true; do gh pr view 5; done 2>&1 &', /quota/],
   // a `while read` fed by an endless pipe is not bounded
   ['yes | while read x; do gh pr view 5; done', /no `sleep`/],
+  ['while read n; do gh pr view 5; done < <(yes)', /no `sleep`/],
+  [
+    'while read n; do gh pr view 5; done < <(yes y | head -c 99999999)',
+    /no `sleep`/,
+  ],
   // a poll nested past the depth cap, inside a loop, is denied unchecked
   [deepEval(10, 'gh pr view 5'), /nested more than 8/],
   ['until gh pr checks 5\ndo\n  echo hi\ndone', /no `sleep`/],
@@ -134,6 +139,7 @@ const ALLOW = [
   'for n in 5 6 7; do gh pr view "$n"; done',
   'while read n; do gh pr view "$n"; done < list.txt',
   'cat list.txt | while read -r n; do gh pr view "$n"; done',
+  'while read n; do gh pr view "$n"; done < <(cat list.txt)',
   'printf "5\\n6\\n" | while read -r n; do gh pr view "$n"; done',
   'while IFS= read -r n; do gh pr checks "$n"; done < <(cat list)',
   // a bounded loop sent to the background

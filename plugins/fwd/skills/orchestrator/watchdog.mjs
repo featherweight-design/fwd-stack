@@ -70,10 +70,11 @@ const flag = (name, dflt) => {
   return i === -1 ? dflt : args[i + 1];
 };
 const repo = flag('repo');
-const stall = Number(flag('stall', 30));
-// A missing or bad value falls back to the default: NaN here would make every poll run back to back.
+// A missing or bad value falls back to the default: NaN or 0 here would make every poll run back to
+// back.
+const stall = positiveOr(flag('stall'), 30);
 const heartbeat = positiveOr(flag('heartbeat'), 150);
-const interval = Number(flag('interval', 120)) * 1000;
+const interval = positiveOr(flag('interval'), 120) * 1000;
 
 // The lean list comes from REST (`gh api`, with {owner}/{repo} filled in by gh), which spends the
 // core quota and not the shared GraphQL one. Treat a full 1000 as a partial list the orchestrator
