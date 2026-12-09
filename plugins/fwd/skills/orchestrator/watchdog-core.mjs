@@ -374,11 +374,13 @@ export const describeRung = (p) =>
 // GitHub rate limits. A limit is not a failed poll: the watchdog waits for the reset rather than
 // counting it toward the five-failure exit.
 
-/** True when an error text is a GitHub rate-limit answer (primary or secondary, GraphQL or REST). */
-export const isRateLimit = (text = '') =>
-  /rate limit|RATE_LIMIT|abuse detection|secondary limit|retry later/i.test(
-    String(text),
-  );
+/** True when an error text talks about a rate limit at all: worth asking `gh api rate_limit`. */
+export const mentionsRateLimit = (text = '') =>
+  /rate.?limit|abuse detection|secondary/i.test(String(text));
+
+/** True when an error text carries secondary-limit wording, which has no reset time to read. */
+export const hasSecondaryLimit = (text = '') =>
+  /secondary rate limit|secondary limit|abuse detection/i.test(String(text));
 
 // The `gh api rate_limit` buckets that PR polling spends.
 const POLLED = ['core', 'graphql'];
@@ -451,3 +453,46 @@ export const restState = (p) =>
   p?.merged_at || p?.merged === true
     ? 'MERGED'
     : (p?.state ?? '').toUpperCase() || undefined;
+
+/**
+ * Sorts a failed poll: a rate limit only when `gh api rate_limit` (`answer`) shows an exhausted
+ * bucket, or the error carries secondary-limit wording; anything else, an outage included, is an
+ * ordinary failure even if its text says "rate limit". `resetSec` is null when none is known.
+ */
+export function classifyPollError(text, answer = null) {
+  const resetSec = rateLimitReset(answer);
+  if (resetSec !== null) return { kind: 'rate-limit', resetSec };
+  if (hasSecondaryLimit(text)) return { kind: 'rate-limit', resetSec: null };
+  return { kind: 'failure', resetSec: null };
+}
+
+export const MAX_FAILURES = 5;
+// About an hour of fixed 5-minute waits, so a limit that never lifts ends the watch.
+export const MAX_RATE_WAITS = 12;
+
+/**
+ * The run's counters after a poll. `outcome` is 'ok' (a poll that got all the way through),
+ * 'rate-limit' or 'failure'. A rate limit counts a consecutive wait, never a failure; a failure
+ * counts a failure and ends the run of waits; an ok poll resets both. `exit` is 'failure' after
+ * MAX_FAILURES failures running, 'rate-limit' after MAX_RATE_WAITS waits running, else null.
+ */
+export function nextPollState({ waits = 0, failures = 0 } = {}, outcome) {
+  if (outcome === 'ok') return { waits: 0, failures: 0, exit: null };
+  if (outcome === 'rate-limit') {
+    const w = waits + 1;
+    return {
+      waits: w,
+      failures,
+      exit: w >= MAX_RATE_WAITS ? 'rate-limit' : null,
+    };
+  }
+  const f = failures + 1;
+  return { waits: 0, failures: f, exit: f >= MAX_FAILURES ? 'failure' : null };
+}
+
+/**
+ * The wait before the next poll, cut to the time left until the heartbeat (`until`, epoch ms) so
+ * a long back-off cannot make the heartbeat late. Never negative.
+ */
+export const clampToHeartbeat = (waitMs, now, until) =>
+  Math.max(0, Math.min(waitMs, until - now));

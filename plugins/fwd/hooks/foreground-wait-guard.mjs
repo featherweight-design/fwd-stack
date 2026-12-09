@@ -11,8 +11,10 @@
 //   - `gh run watch`, or any gh command with `--watch` (`gh pr checks --watch`);
 //   - `tail -f`, `tail -F` or `tail --follow`;
 //   - `watch <command>`, which repeats until interrupted;
-//   - a loop that runs `gh pr checks` or `gh pr view` with no `sleep` in it, which hammers the
-//     GitHub API (the GraphQL quota is shared) instead of waiting between polls.
+//   - a `while` or `until` loop that runs `gh pr checks` or `gh pr view` with no `sleep` in it,
+//     which hammers the GitHub API (the GraphQL quota is shared) instead of waiting between polls.
+//     A bounded loop passes: a `for` over a fixed list, `while read` over a list, a loop fed from
+//     a file, and a loop sent to the background with `&`.
 //
 // The command is split by secret-guard.mjs's parser (pipes, lists, newlines, subshells, `$(...)`,
 // backticks), wrappers such as `timeout`, `nohup` and `xargs` are peeled off so the command they
@@ -38,6 +40,9 @@ const LOOP_START = new Set(['while', 'until', 'for', 'select']);
 const LEADING = new Set(['if', 'then', 'else', 'elif', 'do', '!', '{', 'time']);
 const UNIT = { '': 1, s: 1, m: 60, h: 3600, d: 86400 };
 const isAssignment = (w) => /^[A-Za-z_][A-Za-z0-9_]*(\[[^\]]*\])?\+?=/.test(w);
+
+// gh flags that take their value as the next word, so it is not a positional.
+const VALUE_FLAGS = new Set(['-R', '--repo', '--hostname']);
 
 const POLL_LOOP =
   'A loop around `gh pr checks` or `gh pr view` with no `sleep` in it hits the GitHub API as fast as it can, and the GraphQL quota is shared. Poll the REST check-runs (`gh api repos/<owner>/<repo>/commits/<sha>/check-runs`) at 60 seconds or longer, with a `sleep` inside a command run with `run_in_background`.';
@@ -101,7 +106,7 @@ function judgeWords(words, inLoop) {
       return '`gh … --watch` waits until the checks finish.';
     const pos = [];
     for (let k = 0; k < args.length; k++) {
-      if (args[k] === '-R' || args[k] === '--repo') k++;
+      if (VALUE_FLAGS.has(args[k])) k++;
       else if (!isOption(args[k])) pos.push(args[k]);
     }
     if (pos[0] === 'run' && pos[1] === 'watch')
@@ -137,40 +142,40 @@ function isPrPoll(words) {
     return false;
   const pos = [];
   for (let k = 1; k < w.length; k++) {
-    if (w[k] === '-R' || w[k] === '--repo') k++;
+    if (VALUE_FLAGS.has(w[k])) k++;
     else if (!isOption(w[k])) pos.push(w[k]);
   }
   return pos[0] === 'pr' && (pos[1] === 'checks' || pos[1] === 'view');
 }
 
-function judgeSegment(seg, inLoop, depth) {
+function judgeSegment(seg, inLoop, depth, here) {
   if (runsWatch(seg.words)) return '`watch` repeats until interrupted.';
   const unwrapped = unwrap(seg.words);
   if (unwrapped.skip || unwrapped.envDump) return null;
   if (unwrapped.nested !== undefined)
-    return judge(unwrapped.nested, inLoop, depth + 1);
+    return judge(unwrapped.nested, inLoop, depth + 1, here);
   const words = unwrapped.words;
   if (!words.length) return null;
   const name = basename(words[0]);
   const args = words.slice(1);
-  if (name === 'eval') return judge(args.join(' '), inLoop, depth + 1);
+  if (name === 'eval') return judge(args.join(' '), inLoop, depth + 1, here);
   if (SHELLS.has(name)) {
     for (let k = 0; k < args.length; k++) {
       const a = args[k];
       if (/^-[a-zA-Z]*c[a-zA-Z]*$/.test(a))
         return k + 1 < args.length
-          ? judge(args[k + 1], inLoop, depth + 1)
+          ? judge(args[k + 1], inLoop, depth + 1, here)
           : null;
       if (/^[-+][a-zA-Z]*[oO]$/.test(a)) k++;
       else if (!isOption(a) && !a.startsWith('+')) return null; // a script file
     }
     for (const body of seg.heredocs) {
-      const r = judge(body, inLoop, depth + 1);
+      const r = judge(body, inLoop, depth + 1, here);
       if (r) return r;
     }
     for (const r of seg.redirects)
       if (r.op === '<<<') {
-        const out = judge(r.target, inLoop, depth + 1);
+        const out = judge(r.target, inLoop, depth + 1, here);
         if (out) return out;
       }
     return null;
@@ -178,19 +183,63 @@ function judgeSegment(seg, inLoop, depth) {
   return judgeWords(words, inLoop);
 }
 
-function judge(command, inLoop = false, depth = 0) {
+// True when a loop's own words show it reads a bounded list: `while read ...` or `while mapfile ...`.
+function readsList(words) {
+  let i = 0;
+  while (
+    i < words.length &&
+    (isAssignment(words[i]) ||
+      LEADING.has(words[i]) ||
+      LOOP_START.has(words[i]))
+  )
+    i++;
+  return ['read', 'mapfile', 'readarray'].includes(basename(words[i] ?? ''));
+}
+
+// The loop keyword a segment opens, or null.
+function loopWord(words) {
+  for (const w of words) {
+    if (LOOP_START.has(w)) return w;
+    if (!LEADING.has(w) && !isAssignment(w)) return null;
+  }
+  return null;
+}
+
+// `parent.poll` is set to true when anything judged here runs `gh pr checks` or `gh pr view`,
+// nested shells, `eval`, `$(...)` and heredocs included, so an enclosing loop learns what its body
+// runs.
+function judge(command, inLoop = false, depth = 0, parent = { poll: false }) {
   if (depth > 8) return null;
-  // One flag per open loop: true once the loop has run a `gh pr checks` or `gh pr view`. A sleep
-  // in a loop is denied on its own, so a loop that closes with the flag set has no sleep.
+  // One frame per open loop. Only `while` and `until` loops are polled open-endedly: a `for` loop
+  // runs a fixed list, and `while read` (or a loop fed from a file) walks one, so those are
+  // bounded and may call gh without a sleep. A sleep in any loop is denied on its own, so a
+  // `while` or `until` frame that closes with `poll` set has no sleep.
   const loops = [];
   for (const seg of parseCommands(command)) {
     const step = loopStep(seg.words);
-    if (step > 0) loops.push(false);
+    if (step > 0) {
+      const kind = loopWord(seg.words);
+      loops.push({
+        poll: false,
+        open: (kind === 'while' || kind === 'until') && !readsList(seg.words),
+      });
+    }
+    const here = { poll: false };
     // The loop's own condition (`while sleep 5`) runs on every pass, so it counts as inside.
-    const reason = judgeSegment(seg, inLoop || loops.length > 0, depth);
+    const reason = judgeSegment(seg, inLoop || loops.length > 0, depth, here);
     if (reason) return reason;
-    if (loops.length && isPrPoll(seg.words)) loops[loops.length - 1] = true;
-    if (step < 0 && loops.length && loops.pop()) return POLL_LOOP;
+    if (isPrPoll(seg.words)) here.poll = true;
+    if (here.poll) {
+      parent.poll = true;
+      for (const l of loops) l.poll = true;
+    }
+    if (step < 0 && loops.length) {
+      const l = loops.pop();
+      // A loop fed from a file (`done < list`) is bounded, and one sent to the background with `&`
+      // returns at once.
+      const fed = seg.redirects.some((r) => r.op.startsWith('<'));
+      if (l.open && l.poll && !fed && !seg.background) return POLL_LOOP;
+    }
   }
   return null;
 }

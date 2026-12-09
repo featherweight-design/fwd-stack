@@ -50,7 +50,7 @@ Handoff: `design/<handoff>/` (READINESS 🟡 Yellow) · property table: `<path>`
 Verdict: 3 rows, 2 match, 1 resolved from the nearest drawn pattern, 0 gaps. Contact sheet: <link>.
 ```
 
-**The section must cite a route-by-viewport probe or contact sheet for every signed-in route the PR touches, or name why none exists.** No UI PR merges on a plain "no fixtures" disclosure when the repo has a documented signed-in probe: run the project's signed-in probe (each repo names its own command in its project extension, `.claude/fwd/review-rules.md`) and cite its output.
+**The section must cite a route-by-viewport probe or contact sheet for every signed-in route the PR touches, or name why none exists, or the held `(you)` shot where the environment is not permitted (per `feature-acceptance`), and no UI PR merges on a plain "no fixtures" note when the repo has a documented signed-in probe: run the project's signed-in probe, whose command each repo names in its project extension (`.claude/fwd/review-rules.md`), and cite its output.**
 
 Results: ✅ match · ❌ mismatch (fix it before opening) · 🔸 resolved from the nearest drawn
 pattern (name the pattern) · ⛔ gap (that piece stopped, ruling pending). A PR opens with no ❌

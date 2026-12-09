@@ -10,7 +10,13 @@ import {
   backoffMs,
   describeBackoff,
   fromRestPull,
-  isRateLimit,
+  classifyPollError,
+  clampToHeartbeat,
+  hasSecondaryLimit,
+  MAX_FAILURES,
+  MAX_RATE_WAITS,
+  mentionsRateLimit,
+  nextPollState,
   rateLimitReset,
   restState,
   checksState,
@@ -631,7 +637,7 @@ test('climb: a dependency group keeps one ladder as members come and go', () => 
   assert.deepEqual([lone.due, again.due], [[], []]);
 });
 
-test('isRateLimit reads GraphQL, REST and secondary limit messages, and nothing else', () => {
+test('mentionsRateLimit and hasSecondaryLimit read the error text', () => {
   for (const m of [
     'GraphQL: API rate limit already exceeded for user ID 1. (graphql)',
     'gh: API rate limit exceeded for user ID 1. (HTTP 403)',
@@ -639,15 +645,132 @@ test('isRateLimit reads GraphQL, REST and secondary limit messages, and nothing 
     'gh: You have triggered an abuse detection mechanism (HTTP 403)',
     '{"errors":[{"type":"RATE_LIMITED"}]}',
   ])
-    assert.equal(isRateLimit(m), true, m);
+    assert.equal(mentionsRateLimit(m), true, m);
   for (const m of [
     '',
     undefined,
     'gh: Not Found (HTTP 404)',
     'connection reset by peer',
-    'gh: Bad credentials (HTTP 401)',
+    'Please retry later (HTTP 503)',
   ])
-    assert.equal(isRateLimit(m), false, String(m));
+    assert.equal(mentionsRateLimit(m), false, String(m));
+  assert.equal(
+    hasSecondaryLimit('You have exceeded a secondary rate limit'),
+    true,
+  );
+  assert.equal(hasSecondaryLimit('gh: abuse detection mechanism'), true);
+  assert.equal(
+    hasSecondaryLimit('API rate limit exceeded for user ID 1'),
+    false,
+  );
+  assert.equal(hasSecondaryLimit('retry later'), false);
+});
+
+const exhausted = (resetSec) => ({
+  resources: {
+    core: { remaining: 0, reset: resetSec },
+    graphql: { remaining: 9, reset: 1 },
+  },
+});
+const healthy = {
+  resources: {
+    core: { remaining: 4000, reset: 5 },
+    graphql: { remaining: 4000, reset: 5 },
+  },
+};
+
+test('classifyPollError: a rate limit needs an exhausted bucket or secondary wording', () => {
+  // an exhausted bucket wins, whatever the text says
+  assert.deepEqual(
+    classifyPollError(
+      'gh: API rate limit exceeded (HTTP 403)',
+      exhausted(1234),
+    ),
+    {
+      kind: 'rate-limit',
+      resetSec: 1234,
+    },
+  );
+  assert.equal(
+    classifyPollError('connection reset', exhausted(1234)).kind,
+    'rate-limit',
+  );
+  // secondary wording has no reset time
+  assert.deepEqual(
+    classifyPollError('You have exceeded a secondary rate limit', healthy),
+    {
+      kind: 'rate-limit',
+      resetSec: null,
+    },
+  );
+  assert.equal(
+    classifyPollError('abuse detection mechanism', null).kind,
+    'rate-limit',
+  );
+  // an outage that merely says "rate limit" or "retry later" is an ordinary failure
+  assert.equal(
+    classifyPollError('API rate limit exceeded', healthy).kind,
+    'failure',
+  );
+  assert.equal(
+    classifyPollError('API rate limit exceeded', null).kind,
+    'failure',
+  );
+  assert.equal(
+    classifyPollError('Please retry later (HTTP 503)', null).kind,
+    'failure',
+  );
+  assert.equal(classifyPollError('', undefined).kind, 'failure');
+});
+
+test('nextPollState: a rate limit counts a wait, never a failure, and ends at the ceiling', () => {
+  assert.equal(MAX_RATE_WAITS, 12);
+  let st = { waits: 0, failures: 3 };
+  for (let i = 1; i < MAX_RATE_WAITS; i++) {
+    st = nextPollState(st, 'rate-limit');
+    assert.deepEqual(st, { waits: i, failures: 3, exit: null });
+  }
+  st = nextPollState(st, 'rate-limit');
+  assert.equal(st.waits, MAX_RATE_WAITS);
+  assert.equal(st.exit, 'rate-limit');
+  assert.equal(st.failures, 3);
+});
+
+test('nextPollState: a successful poll resets both counters', () => {
+  assert.deepEqual(nextPollState({ waits: 11, failures: 4 }, 'ok'), {
+    waits: 0,
+    failures: 0,
+    exit: null,
+  });
+  // so a limit that lifts and returns starts its count over
+  let st = { waits: 0, failures: 0 };
+  for (let i = 0; i < MAX_RATE_WAITS - 1; i++)
+    st = nextPollState(st, 'rate-limit');
+  st = nextPollState(st, 'ok');
+  st = nextPollState(st, 'rate-limit');
+  assert.deepEqual(st, { waits: 1, failures: 0, exit: null });
+});
+
+test('nextPollState: failures end the run at five, and break a run of waits', () => {
+  let st = { waits: 0, failures: 0 };
+  for (let i = 1; i < MAX_FAILURES; i++) {
+    st = nextPollState(st, 'failure');
+    assert.deepEqual(st, { waits: 0, failures: i, exit: null });
+  }
+  assert.equal(nextPollState(st, 'failure').exit, 'failure');
+  // a failure between limits makes the waits start over: only consecutive waits count
+  assert.equal(nextPollState({ waits: 8, failures: 0 }, 'failure').waits, 0);
+});
+
+test('clampToHeartbeat cuts a wait to the time left, and never goes negative', () => {
+  const now = 1_000_000;
+  assert.equal(clampToHeartbeat(120_000, now, now + 600_000), 120_000);
+  assert.equal(
+    clampToHeartbeat(65 * 60_000, now, now + 10 * 60_000),
+    10 * 60_000,
+  );
+  assert.equal(clampToHeartbeat(120_000, now, now), 0);
+  assert.equal(clampToHeartbeat(120_000, now, now - 5_000), 0);
 });
 
 test('rateLimitReset is the latest reset among the exhausted polled buckets', () => {

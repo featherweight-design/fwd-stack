@@ -39,16 +39,20 @@ import {
   climb,
   describeEvent,
   backoffMs,
+  classifyPollError,
+  clampToHeartbeat,
+  MAX_FAILURES,
+  MAX_RATE_WAITS,
+  mentionsRateLimit,
+  nextPollState,
   describeBackoff,
   describeRung,
   describeStalled,
   fromRestPull,
   heldPrs,
-  isRateLimit,
   lookupBatch,
   nextSnapshots,
   quietedNumbers,
-  rateLimitReset,
   readLadder,
   restState,
   readSnap,
@@ -213,27 +217,20 @@ const resolveGone = (tried) => {
 };
 
 const until = Date.now() + heartbeat * 60_000;
-let failures = 0;
+let state = { waits: 0, failures: 0 };
 let waitMs = interval;
-// After a rate limit: read when the limit resets (`gh api rate_limit` is REST and free) and wait
-// for it. The wait replaces the usual interval and does not count as a failed poll.
-const backOff = () => {
-  let reset = null;
+// `gh api rate_limit` is REST and free, so it answers even while the limit is spent.
+const readRateLimit = () => {
   try {
-    reset = rateLimitReset(
-      JSON.parse(
-        execFileSync('gh', ['api', 'rate_limit'], {
-          encoding: 'utf8',
-          timeout: 30_000,
-        }),
-      ),
+    return JSON.parse(
+      execFileSync('gh', ['api', 'rate_limit'], {
+        encoding: 'utf8',
+        timeout: 30_000,
+      }),
     );
   } catch {
-    // the fallback wait applies
+    return null;
   }
-  const wait = backoffMs(reset, Date.now(), { floorMs: interval });
-  process.stderr.write(`${describeBackoff(wait, reset !== null)}\n`);
-  return wait.ms;
 };
 for (;;) {
   waitMs = interval;
@@ -284,20 +281,39 @@ for (;;) {
       );
     // Only a poll that got all the way through resets the count: a state write that fails every
     // time must still reach the five-failure alarm.
-    failures = 0;
+    state = nextPollState(state, 'ok');
   } catch (e) {
-    // A rate limit is a wait, not a failure: it never counts toward the five-failure exit.
-    if (isRateLimit(`${e.message}\n${e.stderr ?? ''}${e.stdout ?? ''}`))
-      waitMs = backOff();
+    const text = `${e.message}\n${e.stderr ?? ''}${e.stdout ?? ''}`;
+    // A rate limit is a wait, not a failure, but only one GitHub confirms (an exhausted bucket or
+    // secondary-limit wording): an outage that says "rate limit" is an ordinary failure.
+    const found = classifyPollError(
+      text,
+      mentionsRateLimit(text) ? readRateLimit() : null,
+    );
+    state = nextPollState(state, found.kind);
+    if (found.kind === 'rate-limit' && !state.exit) {
+      const wait = backoffMs(found.resetSec, Date.now(), { floorMs: interval });
+      process.stderr.write(
+        `${describeBackoff(wait, found.resetSec !== null)} (wait ${state.waits} of ${MAX_RATE_WAITS})\n`,
+      );
+      waitMs = wait.ms;
+    }
     // A few failed reads are noise; a run of them is something the orchestrator should hear.
-    else if (++failures >= 5)
+    if (state.exit === 'failure')
       report(
         'error',
-        `GitHub unreadable 5 times running (${String(e.message).split('\n')[0]})`,
+        `GitHub unreadable ${MAX_FAILURES} times running (${String(e.message).split('\n')[0]})`,
+      );
+    else if (state.exit === 'rate-limit')
+      report(
+        'error',
+        `GitHub still rate-limited after ${MAX_RATE_WAITS} waits running; giving up`,
       );
   }
   if (!exiting && Date.now() + interval > until)
     report('heartbeat', 'heartbeat');
   if (exiting) break; // the write callback exits once stdout drains
-  await new Promise((r) => setTimeout(r, waitMs));
+  await new Promise((r) =>
+    setTimeout(r, clampToHeartbeat(waitMs, Date.now(), until)),
+  );
 }
