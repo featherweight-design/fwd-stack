@@ -9,6 +9,13 @@ import {
   sleepSeconds,
 } from './foreground-wait-guard.mjs';
 
+// `while true; do eval "eval ... eval gh pr view 5"; done`, `levels` evals deep.
+function deepEval(levels, inner) {
+  let cmd = inner;
+  for (let i = 0; i < levels; i++) cmd = `eval ${JSON.stringify(cmd)}`;
+  return `while true; do ${cmd}; done`;
+}
+
 // [command, pattern the reason must match]
 const DENY = [
   // the polling loop that held a turn for ten minutes
@@ -44,6 +51,40 @@ const DENY = [
     'N=10; while [ $N -gt 0 ]; do N=$((N-1)); sleep "$DELAY"; done',
     /inside a loop/,
   ],
+  // a gh pr poll loop with no sleep
+  ['until gh pr checks 5; do :; done', /no `sleep`/],
+  ['until gh pr checks 5 --required; do echo waiting; done', /no `sleep`/],
+  ['while gh pr view 5 --json state | grep -q OPEN; do :; done', /no `sleep`/],
+  ['while true; do gh pr checks 5 || break; done', /no `sleep`/],
+  ['while gh --hostname h pr view 5; do :; done', /no `sleep`/],
+  ['until gh -R o/r pr checks 5; do :; done', /no `sleep`/],
+  // a nested shell, eval, command substitution or heredoc in the body still polls
+  ["while true; do bash -c 'gh pr checks 5'; done", /no `sleep`/],
+  ['until false; do eval "gh pr view 5"; done', /no `sleep`/],
+  ['while true; do x=$(gh pr checks 5); done', /no `sleep`/],
+  ['while true; do bash <<EOF\ngh pr view 5\nEOF\ndone', /no `sleep`/],
+  ['while true; do for i in 1; do gh pr checks 5; done; done', /no `sleep`/],
+  // a redirect on `done` does not bound an open loop
+  ['while true; do gh pr view 5; done < list.txt', /no `sleep`/],
+  ['while true; do gh pr view 5; done < /dev/null', /no `sleep`/],
+  ['while true; do gh pr view 5; done <<< "x"', /no `sleep`/],
+  ['until gh pr checks 5; do :; done < /dev/null', /no `sleep`/],
+  // nor does the background: the loop would spend the shared quota forever
+  ['while gh pr checks 5; do :; done &', /quota/],
+  ['until gh pr checks 5; do :; done & echo started', /quota/],
+  ['while true; do gh pr view 5; done &', /quota/],
+  ['while true; do gh pr view 5; done 2>&1 &', /quota/],
+  // a `while read` fed by an endless pipe is not bounded
+  ['yes | while read x; do gh pr view 5; done', /no `sleep`/],
+  ['while read n; do gh pr view 5; done < <(yes)', /no `sleep`/],
+  [
+    'while read n; do gh pr view 5; done < <(yes y | head -c 99999999)',
+    /no `sleep`/,
+  ],
+  // a poll nested past the depth cap, inside a loop, is denied unchecked
+  [deepEval(10, 'gh pr view 5'), /nested more than 8/],
+  ['until gh pr checks 5\ndo\n  echo hi\ndone', /no `sleep`/],
+  ["timeout 600 bash -c 'until gh pr checks 5; do :; done'", /no `sleep`/],
   // gh watchers
   ['gh pr checks 66 --watch', /--watch/],
   ['gh pr checks --watch --interval 30', /--watch/],
@@ -87,6 +128,23 @@ const ALLOW = [
   'sleep --help',
   'gh pr checks 66',
   'gh pr view 66 --json state',
+  'gh pr checks 5 && echo ok',
+  'for f in a b; do echo $f; done; gh pr checks 5',
+  'while read -r n; do echo "$n"; done < list.txt; gh pr view 5',
+  'until git diff --quiet; do git add -A; done',
+  // bounded loops: a `for` over a fixed list and a `while read` over a list run a set number of
+  // times, so they may call gh (REST or not) without a sleep
+  'for n in 1 2; do gh api repos/o/r/commits/abc/check-runs; done',
+  'for i in 1 2 3; do gh pr checks 5; done',
+  'for n in 5 6 7; do gh pr view "$n"; done',
+  'while read n; do gh pr view "$n"; done < list.txt',
+  'cat list.txt | while read -r n; do gh pr view "$n"; done',
+  'while read n; do gh pr view "$n"; done < <(cat list.txt)',
+  'printf "5\\n6\\n" | while read -r n; do gh pr view "$n"; done',
+  'while IFS= read -r n; do gh pr checks "$n"; done < <(cat list)',
+  // a bounded loop sent to the background
+  'for n in 1 2 3; do gh pr checks "$n"; done &',
+  'while read n; do gh pr view "$n"; done < list.txt &',
   'gh run view 123 --log-failed',
   'gh run list --limit 5',
   'tail -n 50 server.log',
@@ -122,6 +180,21 @@ test('allows quick commands, short sleeps and text that only mentions a wait', (
       null,
       `expected allow: ${JSON.stringify(command)}`,
     );
+});
+
+test('a bounded for loop may call gh without a sleep, and an open while loop may not', () => {
+  assert.equal(
+    foregroundWaitDecision('for n in 5 6 7; do gh pr view "$n"; done'),
+    null,
+  );
+  assert.ok(foregroundWaitDecision('while true; do gh pr view 5; done'));
+});
+
+test('the poll-loop denial names the REST check-runs and a background sleep', () => {
+  const reason = foregroundWaitDecision('until gh pr checks 5; do :; done');
+  assert.match(reason, /check-runs/);
+  assert.match(reason, /sleep/);
+  assert.match(reason, /run_in_background/);
 });
 
 test('a background call always passes', () => {

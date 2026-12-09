@@ -10,7 +10,17 @@
 //   - any `sleep` inside a `while`, `until`, `for` or `select` loop, however short;
 //   - `gh run watch`, or any gh command with `--watch` (`gh pr checks --watch`);
 //   - `tail -f`, `tail -F` or `tail --follow`;
-//   - `watch <command>`, which repeats until interrupted.
+//   - `watch <command>`, which repeats until interrupted;
+//   - a `while` or `until` loop that runs `gh pr checks` or `gh pr view` with no `sleep` in it,
+//     which hammers the GitHub API (the GraphQL quota is shared) instead of waiting between polls.
+//     Sending the loop to the background with `&` does not exempt it: it would spend the quota
+//     forever. Only a bounded loop passes: a `for` over a fixed list, or a `while read` /
+//     `mapfile` loop over a list. Only two literal endless forms are denied: `yes | while read`
+//     and `done < <(yes ...)`. Any other endless source is not detected: a substitution at the head
+//     (`while read n < <(yes)`), a later command in the substitution (`< <(cat list; yes)`), a
+//     wrapped `yes` (`env yes`, `timeout 9 yes`), `/dev/zero`, or `while true; do echo; done |`.
+//   - anything nested more than 8 shells deep (`bash -c`, `eval`) inside a loop, since the body
+//     can no longer be checked.
 //
 // The command is split by secret-guard.mjs's parser (pipes, lists, newlines, subshells, `$(...)`,
 // backticks), wrappers such as `timeout`, `nohup` and `xargs` are peeled off so the command they
@@ -36,6 +46,15 @@ const LOOP_START = new Set(['while', 'until', 'for', 'select']);
 const LEADING = new Set(['if', 'then', 'else', 'elif', 'do', '!', '{', 'time']);
 const UNIT = { '': 1, s: 1, m: 60, h: 3600, d: 86400 };
 const isAssignment = (w) => /^[A-Za-z_][A-Za-z0-9_]*(\[[^\]]*\])?\+?=/.test(w);
+
+// gh flags that take their value as the next word, so it is not a positional.
+const VALUE_FLAGS = new Set(['-R', '--repo', '--hostname']);
+
+const POLL_LOOP =
+  'A loop around `gh pr checks` or `gh pr view` with no `sleep` in it hits the GitHub API as fast as it can, and the GraphQL quota is shared. Poll the REST check-runs (`gh api repos/<owner>/<repo>/commits/<sha>/check-runs`) at 60 seconds or longer, with a `sleep` inside a command run with `run_in_background`.';
+
+const TOO_DEEP =
+  'A command nested more than 8 shells deep inside a loop cannot be checked for a poll, so it is denied.';
 
 const BACKGROUND =
   'Run long waits with `run_in_background` on the Bash tool (or with the Monitor tool) so the user can talk to the session; the completion notification wakes you.';
@@ -96,7 +115,7 @@ function judgeWords(words, inLoop) {
       return '`gh … --watch` waits until the checks finish.';
     const pos = [];
     for (let k = 0; k < args.length; k++) {
-      if (args[k] === '-R' || args[k] === '--repo') k++;
+      if (VALUE_FLAGS.has(args[k])) k++;
       else if (!isOption(args[k])) pos.push(args[k]);
     }
     if (pos[0] === 'run' && pos[1] === 'watch')
@@ -115,34 +134,57 @@ function judgeWords(words, inLoop) {
   return null;
 }
 
-function judgeSegment(seg, inLoop, depth) {
+// True when a simple command is `gh pr checks` or `gh pr view`, once leading reserved words,
+// assignments and wrappers are peeled off.
+function isPrPoll(words) {
+  let i = 0;
+  while (
+    i < words.length &&
+    (isAssignment(words[i]) ||
+      LEADING.has(words[i]) ||
+      LOOP_START.has(words[i]))
+  )
+    i++;
+  const un = unwrap(words.slice(i));
+  const w = un.words;
+  if (un.skip || un.envDump || !w?.length || basename(w[0]) !== 'gh')
+    return false;
+  const pos = [];
+  for (let k = 1; k < w.length; k++) {
+    if (VALUE_FLAGS.has(w[k])) k++;
+    else if (!isOption(w[k])) pos.push(w[k]);
+  }
+  return pos[0] === 'pr' && (pos[1] === 'checks' || pos[1] === 'view');
+}
+
+function judgeSegment(seg, inLoop, depth, here) {
   if (runsWatch(seg.words)) return '`watch` repeats until interrupted.';
   const unwrapped = unwrap(seg.words);
   if (unwrapped.skip || unwrapped.envDump) return null;
   if (unwrapped.nested !== undefined)
-    return judge(unwrapped.nested, inLoop, depth + 1);
+    return judge(unwrapped.nested, inLoop, depth + 1, here);
   const words = unwrapped.words;
   if (!words.length) return null;
   const name = basename(words[0]);
   const args = words.slice(1);
-  if (name === 'eval') return judge(args.join(' '), inLoop, depth + 1);
+  if (name === 'eval') return judge(args.join(' '), inLoop, depth + 1, here);
   if (SHELLS.has(name)) {
     for (let k = 0; k < args.length; k++) {
       const a = args[k];
       if (/^-[a-zA-Z]*c[a-zA-Z]*$/.test(a))
         return k + 1 < args.length
-          ? judge(args[k + 1], inLoop, depth + 1)
+          ? judge(args[k + 1], inLoop, depth + 1, here)
           : null;
       if (/^[-+][a-zA-Z]*[oO]$/.test(a)) k++;
       else if (!isOption(a) && !a.startsWith('+')) return null; // a script file
     }
     for (const body of seg.heredocs) {
-      const r = judge(body, inLoop, depth + 1);
+      const r = judge(body, inLoop, depth + 1, here);
       if (r) return r;
     }
     for (const r of seg.redirects)
       if (r.op === '<<<') {
-        const out = judge(r.target, inLoop, depth + 1);
+        const out = judge(r.target, inLoop, depth + 1, here);
         if (out) return out;
       }
     return null;
@@ -150,16 +192,77 @@ function judgeSegment(seg, inLoop, depth) {
   return judgeWords(words, inLoop);
 }
 
-function judge(command, inLoop = false, depth = 0) {
-  if (depth > 8) return null;
-  let loops = 0;
-  for (const seg of parseCommands(command)) {
+// True when a loop's own words show it reads a bounded list: `while read ...` or `while mapfile ...`.
+function readsList(words) {
+  let i = 0;
+  while (
+    i < words.length &&
+    (isAssignment(words[i]) ||
+      LEADING.has(words[i]) ||
+      LOOP_START.has(words[i]))
+  )
+    i++;
+  return ['read', 'mapfile', 'readarray'].includes(basename(words[i] ?? ''));
+}
+
+// The loop keyword a segment opens, or null.
+function loopWord(words) {
+  for (const w of words) {
+    if (LOOP_START.has(w)) return w;
+    if (!LEADING.has(w) && !isAssignment(w)) return null;
+  }
+  return null;
+}
+
+// `parent.poll` is set to true when anything judged here runs `gh pr checks` or `gh pr view`,
+// nested shells, `eval`, `$(...)` and heredocs included, so an enclosing loop learns what its body
+// runs.
+function judge(command, inLoop = false, depth = 0, parent = { poll: false }) {
+  if (depth > 8) return inLoop ? TOO_DEEP : null;
+  // One frame per open loop. Only `while` and `until` loops are polled open-endedly: a `for` loop
+  // runs a fixed list, and `while read` walks one, so those are bounded and may call gh without a
+  // sleep. A `while read` fed by a pipe from `yes` is endless, so it stays open. A sleep in any
+  // loop is denied on its own, so a `while` or `until` frame that closes with `poll` set has no
+  // sleep.
+  const loops = [];
+  let prev = null;
+  const segs = parseCommands(command);
+  for (let at = 0; at < segs.length; at++) {
+    const seg = segs[at];
     const step = loopStep(seg.words);
-    if (step > 0) loops++;
+    if (step > 0) {
+      const kind = loopWord(seg.words);
+      const endless =
+        prev?.pipeTo === seg && basename(prev.words[0] ?? '') === 'yes';
+      loops.push({
+        poll: false,
+        open:
+          (kind === 'while' || kind === 'until') &&
+          (!readsList(seg.words) || endless),
+        // A `while read` loop: bounded unless its `done` turns out to read from `< <(yes)`.
+        reads: (kind === 'while' || kind === 'until') && readsList(seg.words),
+      });
+    }
+    prev = seg;
+    const here = { poll: false };
     // The loop's own condition (`while sleep 5`) runs on every pass, so it counts as inside.
-    const reason = judgeSegment(seg, inLoop || loops > 0, depth);
+    const reason = judgeSegment(seg, inLoop || loops.length > 0, depth, here);
     if (reason) return reason;
-    if (step < 0 && loops > 0) loops--;
+    if (isPrPoll(seg.words)) here.poll = true;
+    if (here.poll) {
+      parent.poll = true;
+      for (const l of loops) l.poll = true;
+    }
+    if (step < 0 && loops.length) {
+      const l = loops.pop();
+      // A redirect on `done` or a trailing `&` does not make an open loop bounded: it still polls
+      // as fast as it can and spends the shared quota.
+      // `done < <(yes)`: the parser puts the substituted command right after the `done` segment.
+      const yesFed =
+        seg.redirects.some((r) => r.op === '<' && r.target === '/dev/fd/63') &&
+        basename(segs[at + 1]?.words[0] ?? '') === 'yes';
+      if ((l.open || (l.reads && yesFed)) && l.poll) return POLL_LOOP;
+    }
   }
   return null;
 }

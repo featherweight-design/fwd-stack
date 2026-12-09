@@ -14,6 +14,10 @@
 // the orchestrator can react by class. The watchdog never messages a lane; the orchestrator acts.
 // On every exit it prints the stalled PRs, a roadmap stale-check reminder and the lane-context
 // table. Re-arm it after acting.
+// A GitHub rate limit (GraphQL or REST) is not a failed poll: the watchdog reads the reset time
+// from `gh api rate_limit`, waits for it (capped at 65 minutes) and does not count it toward the
+// five-failure exit. The lean PR list and the gone-PR lookups use REST; only the checks, reviews
+// and comments call still uses GraphQL.
 // A foreground wait loop blocks the user's messages behind it; never run this in the foreground.
 //
 // PRs labelled `dependencies` share one quiet clock and print as one line, so a burst of them
@@ -24,6 +28,7 @@
 // highest rung then due.
 //
 //   node watchdog.mjs [--repo owner/name] [--stall 30] [--heartbeat 150] [--interval 120]
+//   (stall and heartbeat are minutes, interval is seconds with a floor of 30)
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -34,13 +39,24 @@ import {
   activityNumbers,
   climb,
   describeEvent,
+  backoffMs,
+  classifyPollError,
+  clampToHeartbeat,
+  MAX_FAILURES,
+  MAX_RATE_LIMITED_MS,
+  parseWatchFlags,
+  mentionsRateLimit,
+  nextPollState,
+  describeBackoff,
   describeRung,
   describeStalled,
+  fromRestPull,
   heldPrs,
   lookupBatch,
   nextSnapshots,
   quietedNumbers,
   readLadder,
+  restState,
   readSnap,
   settle,
   snapshots,
@@ -55,33 +71,33 @@ const flag = (name, dflt) => {
   return i === -1 ? dflt : args[i + 1];
 };
 const repo = flag('repo');
-const stall = Number(flag('stall', 30));
-const heartbeat = Number(flag('heartbeat', 150));
-const interval = Number(flag('interval', 120)) * 1000;
+// A missing or bad value falls back to the default, and the interval has a floor: NaN, 0 or a tiny
+// value would make every poll run back to back.
+const flags = parseWatchFlags(flag);
+const { stall, heartbeat } = flags;
+const interval = flags.interval * 1000;
 
-// gh lists 30 by default, drafts included. Ask for far more, and treat a full page as a partial
-// list the orchestrator must hear about rather than a complete one.
+// The lean list comes from REST (`gh api`, with {owner}/{repo} filled in by gh), which spends the
+// core quota and not the shared GraphQL one. Treat a full 1000 as a partial list the orchestrator
+// must hear about rather than a complete one.
 const LIMIT = 1000;
+const ghRepo = () => (repo ? repo : '{owner}/{repo}');
 // The latest poll's list, for the held-PR lines in a report.
 let lastPrs = [];
 const openPrs = () => {
-  const prs = JSON.parse(
+  const pages = JSON.parse(
     execFileSync(
       'gh',
       [
-        'pr',
-        'list',
-        '--state',
-        'open',
-        '--json',
-        'number,title,updatedAt,isDraft,headRefName,labels,author',
-        '--limit',
-        String(LIMIT),
-        ...(repo ? ['--repo', repo] : []),
+        'api',
+        '--paginate',
+        '--slurp',
+        `repos/${ghRepo()}/pulls?state=open&per_page=100`,
       ],
-      { encoding: 'utf8', timeout: 30_000 },
+      { encoding: 'utf8', timeout: 60_000, maxBuffer: 64 * 1024 * 1024 },
     ),
   );
+  const prs = pages.flat().map(fromRestPull);
   if (prs.length >= LIMIT)
     report(
       'error',
@@ -192,20 +208,12 @@ const resolveGone = (tried) => {
   for (const n of tried)
     try {
       const v = JSON.parse(
-        execFileSync(
-          'gh',
-          [
-            'pr',
-            'view',
-            n,
-            '--json',
-            'state',
-            ...(repo ? ['--repo', repo] : []),
-          ],
-          { encoding: 'utf8', timeout: 30_000 },
-        ),
+        execFileSync('gh', ['api', `repos/${ghRepo()}/pulls/${n}`], {
+          encoding: 'utf8',
+          timeout: 30_000,
+        }),
       );
-      answers[n] = v.state;
+      answers[n] = restState(v);
     } catch {
       // retried next poll
     }
@@ -213,8 +221,23 @@ const resolveGone = (tried) => {
 };
 
 const until = Date.now() + heartbeat * 60_000;
-let failures = 0;
+let state = { waits: 0, failures: 0 };
+let waitMs = interval;
+// `gh api rate_limit` is REST and free, so it answers even while the limit is spent.
+const readRateLimit = () => {
+  try {
+    return JSON.parse(
+      execFileSync('gh', ['api', 'rate_limit'], {
+        encoding: 'utf8',
+        timeout: 30_000,
+      }),
+    );
+  } catch {
+    return null;
+  }
+};
 for (;;) {
+  waitMs = interval;
   try {
     const prs = openPrs();
     if (exiting) break;
@@ -262,17 +285,39 @@ for (;;) {
       );
     // Only a poll that got all the way through resets the count: a state write that fails every
     // time must still reach the five-failure alarm.
-    failures = 0;
+    state = nextPollState(state, 'ok');
   } catch (e) {
+    const text = `${e.message}\n${e.stderr ?? ''}${e.stdout ?? ''}`;
+    // A rate limit is a wait, not a failure, but only one GitHub confirms (an exhausted bucket or
+    // secondary-limit wording): an outage that says "rate limit" is an ordinary failure.
+    const found = classifyPollError(
+      text,
+      mentionsRateLimit(text) ? readRateLimit() : null,
+    );
+    state = nextPollState(state, found.kind);
+    if (found.kind === 'rate-limit' && !state.exit) {
+      const wait = backoffMs(found.resetSec, Date.now(), { floorMs: interval });
+      process.stderr.write(
+        `${describeBackoff(wait, found.resetSec !== null)} (rate-limited poll ${state.waits} running)\n`,
+      );
+      waitMs = wait.ms;
+    }
     // A few failed reads are noise; a run of them is something the orchestrator should hear.
-    if (++failures >= 5)
+    if (state.exit === 'failure')
       report(
         'error',
-        `GitHub unreadable 5 times running (${String(e.message).split('\n')[0]})`,
+        `GitHub unreadable ${MAX_FAILURES} times running (${String(e.message).split('\n')[0]})`,
+      );
+    else if (state.exit === 'rate-limit')
+      report(
+        'error',
+        `GitHub still rate-limited after ${Math.round(MAX_RATE_LIMITED_MS / 3_600_000)} hours of waiting; giving up`,
       );
   }
   if (!exiting && Date.now() + interval > until)
     report('heartbeat', 'heartbeat');
   if (exiting) break; // the write callback exits once stdout drains
-  await new Promise((r) => setTimeout(r, interval));
+  await new Promise((r) =>
+    setTimeout(r, clampToHeartbeat(waitMs, Date.now(), until)),
+  );
 }

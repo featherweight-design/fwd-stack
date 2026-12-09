@@ -370,3 +370,169 @@ export function climb(stalled, ladder = {}, reset = [], now = Date.now()) {
 /** The lines a wake prints for a PR on a rung: the instruction for the orchestrator. */
 export const describeRung = (p) =>
   `    rung ${p.rung}: ${RUNGS[p.rung - 1].text}`;
+
+// GitHub rate limits. A limit is not a failed poll: the watchdog waits for the reset rather than
+// counting it toward the five-failure exit.
+
+/** True when an error text talks about a rate limit at all: worth asking `gh api rate_limit`. */
+export const mentionsRateLimit = (text = '') =>
+  /rate.?limit|abuse detection|secondary/i.test(String(text));
+
+/** True when an error text carries secondary-limit wording, which has no reset time to read. */
+export const hasSecondaryLimit = (text = '') =>
+  /secondary rate limit|secondary limit|abuse detection/i.test(String(text));
+
+// The `gh api rate_limit` buckets that PR polling spends.
+const POLLED = ['core', 'graphql'];
+
+/**
+ * The reset time, in epoch seconds, of the `gh api rate_limit` answer's exhausted buckets (the
+ * latest one, since the poll needs both), or null when none is exhausted or the answer is unusable.
+ */
+export function rateLimitReset(answer) {
+  const out = POLLED.map((k) => answer?.resources?.[k])
+    .filter((r) => r && r.remaining === 0 && Number.isFinite(r.reset))
+    .map((r) => r.reset);
+  return out.length ? Math.max(...out) : null;
+}
+
+export const BACKOFF_PAD_MS = 5_000;
+export const BACKOFF_CAP_MS = 65 * 60_000;
+// Used when GitHub gave no reset time (a secondary limit has none).
+export const BACKOFF_FALLBACK_MS = 5 * 60_000;
+
+/**
+ * How long to wait after a rate limit: until the reset plus a small pad, never less than
+ * `floorMs` (the poll interval) and never more than `capMs`. `resetSec` null means the reset is
+ * unknown, so the fallback applies. Returns the wait and whether the cap cut it short.
+ */
+export function backoffMs(
+  resetSec,
+  now,
+  {
+    floorMs = 0,
+    capMs = BACKOFF_CAP_MS,
+    fallbackMs = BACKOFF_FALLBACK_MS,
+  } = {},
+) {
+  const wanted =
+    resetSec === null || resetSec === undefined
+      ? fallbackMs
+      : resetSec * 1000 - now + BACKOFF_PAD_MS;
+  const ms = Math.min(capMs, Math.max(floorMs, wanted));
+  return { ms, capped: wanted > capMs };
+}
+
+/** The stderr line for a back-off, so a long silence is explained. */
+export const describeBackoff = ({ ms, capped }, known) =>
+  `watchdog: GitHub rate limit hit; waiting ${Math.ceil(ms / 60_000)}m ${
+    known
+      ? 'until the limit resets'
+      : '(no reset time given, using a fixed wait)'
+  }${capped ? ', capped, will re-check then' : ''}. Not counted as a failed poll.`;
+
+// REST shapes (`gh api repos/{owner}/{repo}/pulls`) mapped to the `gh pr list --json` shape the
+// rest of the watchdog reads, so the PR polling spends REST quota and not GraphQL.
+
+/** One REST pull request as the lean list shape. */
+export const fromRestPull = (p) => ({
+  number: p.number,
+  title: p.title,
+  updatedAt: p.updated_at,
+  isDraft: p.draft === true,
+  headRefName: p.head?.ref,
+  labels: (p.labels ?? []).map((l) => ({ name: l.name })),
+  author: {
+    login: p.user?.login,
+    is_bot: p.user?.type === 'Bot',
+  },
+});
+
+/** A REST pull request's state in the `gh pr view --json state` vocabulary. */
+export const restState = (p) =>
+  p?.merged_at || p?.merged === true
+    ? 'MERGED'
+    : (p?.state ?? '').toUpperCase() || undefined;
+
+/**
+ * Sorts a failed poll: a rate limit only when `gh api rate_limit` (`answer`) shows an exhausted
+ * bucket, or the error carries secondary-limit wording; anything else, an outage included, is an
+ * ordinary failure even if its text says "rate limit". `resetSec` is null when none is known.
+ */
+export function classifyPollError(text, answer = null) {
+  const resetSec = rateLimitReset(answer);
+  if (resetSec !== null) return { kind: 'rate-limit', resetSec };
+  if (hasSecondaryLimit(text)) return { kind: 'rate-limit', resetSec: null };
+  return { kind: 'failure', resetSec: null };
+}
+
+export const MAX_FAILURES = 5;
+// Rate-limit waits follow the reset (up to 65 minutes each), so the ceiling is elapsed time, not a
+// count: once a run of consecutive rate-limited polls spans this long, the watch gives up.
+export const MAX_RATE_LIMITED_MS = 3 * 60 * 60_000;
+
+/**
+ * The run's counters after a poll. `outcome` is 'ok' (a poll that got all the way through),
+ * 'rate-limit' or 'failure'; `now` is epoch ms. A rate limit counts a consecutive wait and starts
+ * (or continues) the clock in `since`, never a failure; a failure counts a failure and ends the
+ * run of waits; an ok poll resets everything. `exit` is 'failure' after MAX_FAILURES failures
+ * running, 'rate-limit' once the run of rate-limited polls has lasted MAX_RATE_LIMITED_MS, else
+ * null.
+ */
+export function nextPollState(
+  { waits = 0, failures = 0, since = null } = {},
+  outcome,
+  now = Date.now(),
+) {
+  if (outcome === 'ok')
+    return { waits: 0, failures: 0, since: null, exit: null };
+  if (outcome === 'rate-limit') {
+    const start = since ?? now;
+    return {
+      waits: waits + 1,
+      failures,
+      since: start,
+      exit: now - start >= MAX_RATE_LIMITED_MS ? 'rate-limit' : null,
+    };
+  }
+  const f = failures + 1;
+  return {
+    waits: 0,
+    failures: f,
+    since: null,
+    exit: f >= MAX_FAILURES ? 'failure' : null,
+  };
+}
+
+/** A flag value as a positive finite number, or `dflt` when it is missing, not a number or <= 0. */
+export const positiveOr = (value, dflt) => {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : dflt;
+};
+
+/** Flag defaults: `stall` and `heartbeat` in minutes, `interval` in seconds. */
+export const WATCH_DEFAULTS = { stall: 30, heartbeat: 150, interval: 120 };
+
+/** The poll interval never goes below this many seconds, so a typo cannot hammer the API. */
+export const MIN_INTERVAL_S = 30;
+
+/**
+ * The watchdog's numeric flags from `get(name)` (the raw flag value or undefined). A missing or bad
+ * value falls back to its default, and `interval` is raised to MIN_INTERVAL_S.
+ */
+export const parseWatchFlags = (get) => ({
+  stall: positiveOr(get('stall'), WATCH_DEFAULTS.stall),
+  heartbeat: positiveOr(get('heartbeat'), WATCH_DEFAULTS.heartbeat),
+  interval: Math.max(
+    MIN_INTERVAL_S,
+    positiveOr(get('interval'), WATCH_DEFAULTS.interval),
+  ),
+});
+
+/**
+ * The wait before the next poll, cut to the time left until the heartbeat (`until`, epoch ms) so
+ * a long back-off cannot make the heartbeat late. Never negative. A `until` that is not a finite
+ * number cannot clamp anything, so the wait is returned as it is.
+ */
+export const clampToHeartbeat = (waitMs, now, until) =>
+  Number.isFinite(until) ? Math.max(0, Math.min(waitMs, until - now)) : waitMs;

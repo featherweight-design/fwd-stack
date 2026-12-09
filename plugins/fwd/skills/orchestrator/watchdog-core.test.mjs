@@ -4,6 +4,25 @@ import assert from 'node:assert/strict';
 
 import {
   activityNumbers,
+  BACKOFF_CAP_MS,
+  BACKOFF_FALLBACK_MS,
+  BACKOFF_PAD_MS,
+  backoffMs,
+  describeBackoff,
+  fromRestPull,
+  classifyPollError,
+  clampToHeartbeat,
+  hasSecondaryLimit,
+  MAX_FAILURES,
+  MAX_RATE_LIMITED_MS,
+  positiveOr,
+  parseWatchFlags,
+  WATCH_DEFAULTS,
+  MIN_INTERVAL_S,
+  mentionsRateLimit,
+  nextPollState,
+  rateLimitReset,
+  restState,
   checksState,
   climb,
   describeRung,
@@ -620,4 +639,301 @@ test('climb: a dependency group keeps one ladder as members come and go', () => 
   const lone = poll([dep(11, at('19:00:00'))], first.next);
   const again = poll(members.slice(0, 2), lone.next);
   assert.deepEqual([lone.due, again.due], [[], []]);
+});
+
+test('mentionsRateLimit and hasSecondaryLimit read the error text', () => {
+  for (const m of [
+    'GraphQL: API rate limit already exceeded for user ID 1. (graphql)',
+    'gh: API rate limit exceeded for user ID 1. (HTTP 403)',
+    'You have exceeded a secondary rate limit. Please wait',
+    'gh: You have triggered an abuse detection mechanism (HTTP 403)',
+    '{"errors":[{"type":"RATE_LIMITED"}]}',
+  ])
+    assert.equal(mentionsRateLimit(m), true, m);
+  for (const m of [
+    '',
+    undefined,
+    'gh: Not Found (HTTP 404)',
+    'connection reset by peer',
+    'Please retry later (HTTP 503)',
+  ])
+    assert.equal(mentionsRateLimit(m), false, String(m));
+  assert.equal(
+    hasSecondaryLimit('You have exceeded a secondary rate limit'),
+    true,
+  );
+  assert.equal(hasSecondaryLimit('gh: abuse detection mechanism'), true);
+  assert.equal(
+    hasSecondaryLimit('API rate limit exceeded for user ID 1'),
+    false,
+  );
+  assert.equal(hasSecondaryLimit('retry later'), false);
+});
+
+const exhausted = (resetSec) => ({
+  resources: {
+    core: { remaining: 0, reset: resetSec },
+    graphql: { remaining: 9, reset: 1 },
+  },
+});
+const healthy = {
+  resources: {
+    core: { remaining: 4000, reset: 5 },
+    graphql: { remaining: 4000, reset: 5 },
+  },
+};
+
+test('classifyPollError: a rate limit needs an exhausted bucket or secondary wording', () => {
+  // an exhausted bucket wins, whatever the text says
+  assert.deepEqual(
+    classifyPollError(
+      'gh: API rate limit exceeded (HTTP 403)',
+      exhausted(1234),
+    ),
+    {
+      kind: 'rate-limit',
+      resetSec: 1234,
+    },
+  );
+  assert.equal(
+    classifyPollError('connection reset', exhausted(1234)).kind,
+    'rate-limit',
+  );
+  // secondary wording has no reset time
+  assert.deepEqual(
+    classifyPollError('You have exceeded a secondary rate limit', healthy),
+    {
+      kind: 'rate-limit',
+      resetSec: null,
+    },
+  );
+  assert.equal(
+    classifyPollError('abuse detection mechanism', null).kind,
+    'rate-limit',
+  );
+  // an outage that merely says "rate limit" or "retry later" is an ordinary failure
+  assert.equal(
+    classifyPollError('API rate limit exceeded', healthy).kind,
+    'failure',
+  );
+  assert.equal(
+    classifyPollError('API rate limit exceeded', null).kind,
+    'failure',
+  );
+  assert.equal(
+    classifyPollError('Please retry later (HTTP 503)', null).kind,
+    'failure',
+  );
+  assert.equal(classifyPollError('', undefined).kind, 'failure');
+});
+
+test('nextPollState: a rate limit counts a wait, never a failure, and ends after three hours', () => {
+  assert.equal(MAX_RATE_LIMITED_MS, 3 * 60 * 60_000);
+  const t0 = 1_000_000;
+  let st = nextPollState({ waits: 0, failures: 3 }, 'rate-limit', t0);
+  assert.deepEqual(st, { waits: 1, failures: 3, since: t0, exit: null });
+  // 65-minute waits: the second and third polls are inside the window, the fourth is not
+  st = nextPollState(st, 'rate-limit', t0 + 65 * 60_000);
+  st = nextPollState(st, 'rate-limit', t0 + 130 * 60_000);
+  assert.deepEqual([st.waits, st.since, st.exit], [3, t0, null]);
+  st = nextPollState(st, 'rate-limit', t0 + 195 * 60_000);
+  assert.equal(st.exit, 'rate-limit');
+  assert.equal(st.failures, 3);
+  // the cutoff is exact
+  assert.equal(
+    nextPollState({ since: t0 }, 'rate-limit', t0 + MAX_RATE_LIMITED_MS - 1)
+      .exit,
+    null,
+  );
+  assert.equal(
+    nextPollState({ since: t0 }, 'rate-limit', t0 + MAX_RATE_LIMITED_MS).exit,
+    'rate-limit',
+  );
+});
+
+test('nextPollState: a successful poll resets the counters and the clock', () => {
+  assert.deepEqual(
+    nextPollState({ waits: 11, failures: 4, since: 5 }, 'ok', 99),
+    { waits: 0, failures: 0, since: null, exit: null },
+  );
+  // so a limit that lifts and returns starts its three hours over
+  const t0 = 1_000_000;
+  let st = nextPollState({}, 'rate-limit', t0);
+  st = nextPollState(st, 'ok', t0 + 2 * 3_600_000);
+  st = nextPollState(st, 'rate-limit', t0 + 4 * 3_600_000);
+  assert.deepEqual(st, {
+    waits: 1,
+    failures: 0,
+    since: t0 + 4 * 3_600_000,
+    exit: null,
+  });
+});
+
+test('nextPollState: failures end the run at five, and break a run of waits', () => {
+  let st = { waits: 0, failures: 0 };
+  for (let i = 1; i < MAX_FAILURES; i++) {
+    st = nextPollState(st, 'failure', 1);
+    assert.deepEqual(st, { waits: 0, failures: i, since: null, exit: null });
+  }
+  assert.equal(nextPollState(st, 'failure', 1).exit, 'failure');
+  // a failure between limits ends the run of waits: only consecutive ones count
+  const broken = nextPollState({ waits: 8, since: 1 }, 'failure', 2);
+  assert.deepEqual([broken.waits, broken.since], [0, null]);
+});
+
+test('parseWatchFlags applies the real defaults, rejects bad values and floors the interval', () => {
+  const parse = (o) => parseWatchFlags((name) => o[name]);
+  assert.deepEqual(parse({}), WATCH_DEFAULTS);
+  assert.equal(MIN_INTERVAL_S, 30);
+  for (const bad of ['abc', '0', '-1', '', 'NaN']) {
+    assert.deepEqual(
+      parse({ stall: bad, heartbeat: bad, interval: bad }),
+      WATCH_DEFAULTS,
+      bad,
+    );
+  }
+  assert.equal(parse({ interval: '0.01' }).interval, 30);
+  assert.equal(parse({ interval: '29' }).interval, 30);
+  assert.equal(parse({ interval: '30' }).interval, 30);
+  assert.equal(parse({ interval: '90' }).interval, 90);
+  assert.equal(parse({ stall: '45', heartbeat: '60' }).stall, 45);
+});
+
+test('positiveOr keeps a positive finite number and falls back otherwise', () => {
+  assert.equal(positiveOr('90', 150), 90);
+  assert.equal(positiveOr(45, 150), 45);
+  assert.equal(positiveOr('0.5', 150), 0.5);
+  for (const bad of [
+    undefined,
+    null,
+    '',
+    'soon',
+    NaN,
+    Infinity,
+    '0',
+    0,
+    '-5',
+    -5,
+  ])
+    assert.equal(positiveOr(bad, 150), 150, String(bad));
+});
+
+test('clampToHeartbeat cuts a wait to the time left, and never goes negative', () => {
+  const now = 1_000_000;
+  assert.equal(clampToHeartbeat(120_000, now, now + 600_000), 120_000);
+  assert.equal(
+    clampToHeartbeat(65 * 60_000, now, now + 10 * 60_000),
+    10 * 60_000,
+  );
+  assert.equal(clampToHeartbeat(120_000, now, now), 0);
+  assert.equal(clampToHeartbeat(120_000, now, now - 5_000), 0);
+  // a heartbeat that is not a finite time cannot clamp: the wait stands
+  for (const bad of [NaN, undefined, Infinity])
+    assert.equal(clampToHeartbeat(120_000, now, bad), 120_000, String(bad));
+});
+
+test('rateLimitReset is the latest reset among the exhausted polled buckets', () => {
+  const answer = (core, graphql, search) => ({
+    resources: {
+      core: { remaining: core[0], reset: core[1] },
+      graphql: { remaining: graphql[0], reset: graphql[1] },
+      search: { remaining: search[0], reset: search[1] },
+    },
+  });
+  assert.equal(rateLimitReset(answer([0, 1000], [10, 2000], [0, 9000])), 1000);
+  assert.equal(rateLimitReset(answer([10, 1000], [0, 2000], [5, 9000])), 2000);
+  assert.equal(rateLimitReset(answer([0, 1000], [0, 2000], [5, 9000])), 2000);
+  assert.equal(rateLimitReset(answer([10, 1000], [10, 2000], [0, 9000])), null);
+  assert.equal(rateLimitReset({}), null);
+  assert.equal(rateLimitReset(null), null);
+  assert.equal(
+    rateLimitReset({ resources: { core: { remaining: 0, reset: 'soon' } } }),
+    null,
+  );
+});
+
+test('backoffMs waits for the reset plus a pad, within the floor and the cap', () => {
+  const t = 1_000_000_000_000;
+  const reset = t / 1000 + 600;
+  assert.deepEqual(backoffMs(reset, t), {
+    ms: 600_000 + BACKOFF_PAD_MS,
+    capped: false,
+  });
+  // a reset already past waits at least the floor (the poll interval)
+  assert.deepEqual(backoffMs(t / 1000 - 30, t, { floorMs: 120_000 }), {
+    ms: 120_000,
+    capped: false,
+  });
+  // a reset further away than the cap is cut to it, and says so
+  assert.deepEqual(backoffMs(t / 1000 + 4 * 3600, t), {
+    ms: BACKOFF_CAP_MS,
+    capped: true,
+  });
+  // no reset time (a secondary limit) uses the fixed wait
+  assert.deepEqual(backoffMs(null, t), {
+    ms: BACKOFF_FALLBACK_MS,
+    capped: false,
+  });
+  assert.equal(backoffMs(undefined, t).ms, BACKOFF_FALLBACK_MS);
+});
+
+test('describeBackoff says how long, why, and that it is not a failure', () => {
+  const known = describeBackoff({ ms: 600_000, capped: false }, true);
+  assert.match(known, /waiting 10m until the limit resets/);
+  assert.match(known, /Not counted as a failed poll/);
+  assert.match(
+    describeBackoff({ ms: 300_000, capped: false }, false),
+    /no reset time given/,
+  );
+  assert.match(
+    describeBackoff({ ms: BACKOFF_CAP_MS, capped: true }, true),
+    /capped/,
+  );
+});
+
+test('fromRestPull maps a REST pull request to the lean list shape', () => {
+  const rest = {
+    number: 7,
+    title: 'Bump x',
+    updated_at: '2026-12-09T10:00:00Z',
+    draft: false,
+    head: { ref: 'dependabot/x' },
+    labels: [{ name: 'dependencies', id: 1 }],
+    user: { login: 'dependabot[bot]', type: 'Bot' },
+  };
+  assert.deepEqual(fromRestPull(rest), {
+    number: 7,
+    title: 'Bump x',
+    updatedAt: '2026-12-09T10:00:00Z',
+    isDraft: false,
+    headRefName: 'dependabot/x',
+    labels: [{ name: 'dependencies' }],
+    author: { login: 'dependabot[bot]', is_bot: true },
+  });
+  const sparse = fromRestPull({
+    number: 8,
+    draft: true,
+    user: { login: 'hugh', type: 'User' },
+  });
+  assert.equal(sparse.isDraft, true);
+  assert.deepEqual(sparse.labels, []);
+  assert.equal(sparse.author.is_bot, false);
+  // the mapped shape feeds the existing logic: a dependency bot PR is grouped
+  assert.equal(
+    stalledGroups([fromRestPull(rest)], Date.parse('2026-12-09T12:00:00Z'))[0]
+      .number,
+    GROUP_KEY,
+  );
+});
+
+test('restState uses the gh vocabulary: MERGED, CLOSED, OPEN, or undefined', () => {
+  assert.equal(
+    restState({ state: 'closed', merged_at: '2026-12-09T10:00:00Z' }),
+    'MERGED',
+  );
+  assert.equal(restState({ state: 'closed', merged: true }), 'MERGED');
+  assert.equal(restState({ state: 'closed', merged_at: null }), 'CLOSED');
+  assert.equal(restState({ state: 'open' }), 'OPEN');
+  assert.equal(restState({}), undefined);
+  assert.equal(restState(null), undefined);
 });
