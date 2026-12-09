@@ -15,9 +15,10 @@
 //     which hammers the GitHub API (the GraphQL quota is shared) instead of waiting between polls.
 //     Sending the loop to the background with `&` does not exempt it: it would spend the quota
 //     forever. Only a bounded loop passes: a `for` over a fixed list, or a `while read` /
-//     `mapfile` loop over a list. A `while read` loop fed from `yes`, by a pipe or by
-//     `done < <(yes)`, is not bounded; any other endless source (`while true; do echo; done |
-//     while read ...`, `< <(cat /dev/zero)`) is still not detected.
+//     `mapfile` loop over a list. Only two literal endless forms are denied: `yes | while read`
+//     and `done < <(yes ...)`. Any other endless source is not detected: a substitution at the head
+//     (`while read n < <(yes)`), a later command in the substitution (`< <(cat list; yes)`), a
+//     wrapped `yes` (`env yes`, `timeout 9 yes`), `/dev/zero`, or `while true; do echo; done |`.
 //   - anything nested more than 8 shells deep (`bash -c`, `eval`) inside a loop, since the body
 //     can no longer be checked.
 //

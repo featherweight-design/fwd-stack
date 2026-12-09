@@ -510,6 +510,25 @@ export const positiveOr = (value, dflt) => {
   return Number.isFinite(n) && n > 0 ? n : dflt;
 };
 
+/** Flag defaults: `stall` and `heartbeat` in minutes, `interval` in seconds. */
+export const WATCH_DEFAULTS = { stall: 30, heartbeat: 150, interval: 120 };
+
+/** The poll interval never goes below this many seconds, so a typo cannot hammer the API. */
+export const MIN_INTERVAL_S = 30;
+
+/**
+ * The watchdog's numeric flags from `get(name)` (the raw flag value or undefined). A missing or bad
+ * value falls back to its default, and `interval` is raised to MIN_INTERVAL_S.
+ */
+export const parseWatchFlags = (get) => ({
+  stall: positiveOr(get('stall'), WATCH_DEFAULTS.stall),
+  heartbeat: positiveOr(get('heartbeat'), WATCH_DEFAULTS.heartbeat),
+  interval: Math.max(
+    MIN_INTERVAL_S,
+    positiveOr(get('interval'), WATCH_DEFAULTS.interval),
+  ),
+});
+
 /**
  * The wait before the next poll, cut to the time left until the heartbeat (`until`, epoch ms) so
  * a long back-off cannot make the heartbeat late. Never negative. A `until` that is not a finite

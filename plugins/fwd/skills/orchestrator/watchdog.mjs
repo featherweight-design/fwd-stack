@@ -28,6 +28,7 @@
 // highest rung then due.
 //
 //   node watchdog.mjs [--repo owner/name] [--stall 30] [--heartbeat 150] [--interval 120]
+//   (stall and heartbeat are minutes, interval is seconds with a floor of 30)
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -43,7 +44,7 @@ import {
   clampToHeartbeat,
   MAX_FAILURES,
   MAX_RATE_LIMITED_MS,
-  positiveOr,
+  parseWatchFlags,
   mentionsRateLimit,
   nextPollState,
   describeBackoff,
@@ -70,11 +71,11 @@ const flag = (name, dflt) => {
   return i === -1 ? dflt : args[i + 1];
 };
 const repo = flag('repo');
-// A missing or bad value falls back to the default: NaN or 0 here would make every poll run back to
-// back.
-const stall = positiveOr(flag('stall'), 30);
-const heartbeat = positiveOr(flag('heartbeat'), 150);
-const interval = positiveOr(flag('interval'), 120) * 1000;
+// A missing or bad value falls back to the default, and the interval has a floor: NaN, 0 or a tiny
+// value would make every poll run back to back.
+const flags = parseWatchFlags(flag);
+const { stall, heartbeat } = flags;
+const interval = flags.interval * 1000;
 
 // The lean list comes from REST (`gh api`, with {owner}/{repo} filled in by gh), which spends the
 // core quota and not the shared GraphQL one. Treat a full 1000 as a partial list the orchestrator

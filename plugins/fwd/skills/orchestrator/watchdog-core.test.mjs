@@ -16,6 +16,9 @@ import {
   MAX_FAILURES,
   MAX_RATE_LIMITED_MS,
   positiveOr,
+  parseWatchFlags,
+  WATCH_DEFAULTS,
+  MIN_INTERVAL_S,
   mentionsRateLimit,
   nextPollState,
   rateLimitReset,
@@ -778,18 +781,25 @@ test('nextPollState: failures end the run at five, and break a run of waits', ()
   assert.deepEqual([broken.waits, broken.since], [0, null]);
 });
 
+test('parseWatchFlags applies the real defaults, rejects bad values and floors the interval', () => {
+  const parse = (o) => parseWatchFlags((name) => o[name]);
+  assert.deepEqual(parse({}), WATCH_DEFAULTS);
+  assert.equal(MIN_INTERVAL_S, 30);
+  for (const bad of ['abc', '0', '-1', '', 'NaN']) {
+    assert.deepEqual(
+      parse({ stall: bad, heartbeat: bad, interval: bad }),
+      WATCH_DEFAULTS,
+      bad,
+    );
+  }
+  assert.equal(parse({ interval: '0.01' }).interval, 30);
+  assert.equal(parse({ interval: '29' }).interval, 30);
+  assert.equal(parse({ interval: '30' }).interval, 30);
+  assert.equal(parse({ interval: '90' }).interval, 90);
+  assert.equal(parse({ stall: '45', heartbeat: '60' }).stall, 45);
+});
+
 test('positiveOr keeps a positive finite number and falls back otherwise', () => {
-  // the call sites: --interval (minutes, default 120), --stall (default 30), --heartbeat (150)
-  for (const [raw, dflt] of [
-    ['abc', 120],
-    ['0', 120],
-    [undefined, 120],
-    ['-1', 30],
-    ['', 30],
-    ['NaN', 150],
-  ])
-    assert.equal(positiveOr(raw, dflt), dflt, `${raw} -> ${dflt}`);
-  assert.equal(positiveOr('2', 120) * 1000, 2000);
   assert.equal(positiveOr('90', 150), 90);
   assert.equal(positiveOr(45, 150), 45);
   assert.equal(positiveOr('0.5', 150), 0.5);
