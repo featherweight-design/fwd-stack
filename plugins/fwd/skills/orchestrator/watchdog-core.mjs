@@ -467,32 +467,53 @@ export function classifyPollError(text, answer = null) {
 }
 
 export const MAX_FAILURES = 5;
-// About an hour of fixed 5-minute waits, so a limit that never lifts ends the watch.
-export const MAX_RATE_WAITS = 12;
+// Rate-limit waits follow the reset (up to 65 minutes each), so the ceiling is elapsed time, not a
+// count: once a run of consecutive rate-limited polls spans this long, the watch gives up.
+export const MAX_RATE_LIMITED_MS = 3 * 60 * 60_000;
 
 /**
  * The run's counters after a poll. `outcome` is 'ok' (a poll that got all the way through),
- * 'rate-limit' or 'failure'. A rate limit counts a consecutive wait, never a failure; a failure
- * counts a failure and ends the run of waits; an ok poll resets both. `exit` is 'failure' after
- * MAX_FAILURES failures running, 'rate-limit' after MAX_RATE_WAITS waits running, else null.
+ * 'rate-limit' or 'failure'; `now` is epoch ms. A rate limit counts a consecutive wait and starts
+ * (or continues) the clock in `since`, never a failure; a failure counts a failure and ends the
+ * run of waits; an ok poll resets everything. `exit` is 'failure' after MAX_FAILURES failures
+ * running, 'rate-limit' once the run of rate-limited polls has lasted MAX_RATE_LIMITED_MS, else
+ * null.
  */
-export function nextPollState({ waits = 0, failures = 0 } = {}, outcome) {
-  if (outcome === 'ok') return { waits: 0, failures: 0, exit: null };
+export function nextPollState(
+  { waits = 0, failures = 0, since = null } = {},
+  outcome,
+  now = Date.now(),
+) {
+  if (outcome === 'ok')
+    return { waits: 0, failures: 0, since: null, exit: null };
   if (outcome === 'rate-limit') {
-    const w = waits + 1;
+    const start = since ?? now;
     return {
-      waits: w,
+      waits: waits + 1,
       failures,
-      exit: w >= MAX_RATE_WAITS ? 'rate-limit' : null,
+      since: start,
+      exit: now - start >= MAX_RATE_LIMITED_MS ? 'rate-limit' : null,
     };
   }
   const f = failures + 1;
-  return { waits: 0, failures: f, exit: f >= MAX_FAILURES ? 'failure' : null };
+  return {
+    waits: 0,
+    failures: f,
+    since: null,
+    exit: f >= MAX_FAILURES ? 'failure' : null,
+  };
 }
+
+/** A flag value as a positive finite number, or `dflt` when it is missing, not a number or <= 0. */
+export const positiveOr = (value, dflt) => {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : dflt;
+};
 
 /**
  * The wait before the next poll, cut to the time left until the heartbeat (`until`, epoch ms) so
- * a long back-off cannot make the heartbeat late. Never negative.
+ * a long back-off cannot make the heartbeat late. Never negative. A `until` that is not a finite
+ * number cannot clamp anything, so the wait is returned as it is.
  */
 export const clampToHeartbeat = (waitMs, now, until) =>
-  Math.max(0, Math.min(waitMs, until - now));
+  Number.isFinite(until) ? Math.max(0, Math.min(waitMs, until - now)) : waitMs;

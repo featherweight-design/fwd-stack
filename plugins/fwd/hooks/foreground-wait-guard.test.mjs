@@ -9,6 +9,13 @@ import {
   sleepSeconds,
 } from './foreground-wait-guard.mjs';
 
+// `while true; do eval "eval ... eval gh pr view 5"; done`, `levels` evals deep.
+function deepEval(levels, inner) {
+  let cmd = inner;
+  for (let i = 0; i < levels; i++) cmd = `eval ${JSON.stringify(cmd)}`;
+  return `while true; do ${cmd}; done`;
+}
+
 // [command, pattern the reason must match]
 const DENY = [
   // the polling loop that held a turn for ten minutes
@@ -57,8 +64,20 @@ const DENY = [
   ['while true; do x=$(gh pr checks 5); done', /no `sleep`/],
   ['while true; do bash <<EOF\ngh pr view 5\nEOF\ndone', /no `sleep`/],
   ['while true; do for i in 1; do gh pr checks 5; done; done', /no `sleep`/],
-  // the background sends only the loop it ends, not a later one
-  ['while true; do :; done & while gh pr view 5; do :; done', /no `sleep`/],
+  // a redirect on `done` does not bound an open loop
+  ['while true; do gh pr view 5; done < list.txt', /no `sleep`/],
+  ['while true; do gh pr view 5; done < /dev/null', /no `sleep`/],
+  ['while true; do gh pr view 5; done <<< "x"', /no `sleep`/],
+  ['until gh pr checks 5; do :; done < /dev/null', /no `sleep`/],
+  // nor does the background: the loop would spend the shared quota forever
+  ['while gh pr checks 5; do :; done &', /quota/],
+  ['until gh pr checks 5; do :; done & echo started', /quota/],
+  ['while true; do gh pr view 5; done &', /quota/],
+  ['while true; do gh pr view 5; done 2>&1 &', /quota/],
+  // a `while read` fed by an endless pipe is not bounded
+  ['yes | while read x; do gh pr view 5; done', /no `sleep`/],
+  // a poll nested past the depth cap, inside a loop, is denied unchecked
+  [deepEval(10, 'gh pr view 5'), /nested more than 8/],
   ['until gh pr checks 5\ndo\n  echo hi\ndone', /no `sleep`/],
   ["timeout 600 bash -c 'until gh pr checks 5; do :; done'", /no `sleep`/],
   // gh watchers
@@ -114,11 +133,12 @@ const ALLOW = [
   'for i in 1 2 3; do gh pr checks 5; done',
   'for n in 5 6 7; do gh pr view "$n"; done',
   'while read n; do gh pr view "$n"; done < list.txt',
+  'cat list.txt | while read -r n; do gh pr view "$n"; done',
   'printf "5\\n6\\n" | while read -r n; do gh pr view "$n"; done',
   'while IFS= read -r n; do gh pr checks "$n"; done < <(cat list)',
-  // a loop sent to the background returns at once
-  'while gh pr checks 5; do :; done &',
-  'until gh pr checks 5; do :; done & echo started',
+  // a bounded loop sent to the background
+  'for n in 1 2 3; do gh pr checks "$n"; done &',
+  'while read n; do gh pr view "$n"; done < list.txt &',
   'gh run view 123 --log-failed',
   'gh run list --limit 5',
   'tail -n 50 server.log',

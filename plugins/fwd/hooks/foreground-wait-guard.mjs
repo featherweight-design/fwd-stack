@@ -13,8 +13,12 @@
 //   - `watch <command>`, which repeats until interrupted;
 //   - a `while` or `until` loop that runs `gh pr checks` or `gh pr view` with no `sleep` in it,
 //     which hammers the GitHub API (the GraphQL quota is shared) instead of waiting between polls.
-//     A bounded loop passes: a `for` over a fixed list, `while read` over a list, a loop fed from
-//     a file, and a loop sent to the background with `&`.
+//     Sending the loop to the background with `&` does not exempt it: it would spend the quota
+//     forever. Only a bounded loop passes: a `for` over a fixed list, or a `while read` /
+//     `mapfile` loop over a list. A `while read` loop fed by a pipe from `yes` is not bounded; any
+//     other endless source (`while true; do echo; done | while read ...`) is not detected.
+//   - anything nested more than 8 shells deep (`bash -c`, `eval`) inside a loop, since the body
+//     can no longer be checked.
 //
 // The command is split by secret-guard.mjs's parser (pipes, lists, newlines, subshells, `$(...)`,
 // backticks), wrappers such as `timeout`, `nohup` and `xargs` are peeled off so the command they
@@ -46,6 +50,9 @@ const VALUE_FLAGS = new Set(['-R', '--repo', '--hostname']);
 
 const POLL_LOOP =
   'A loop around `gh pr checks` or `gh pr view` with no `sleep` in it hits the GitHub API as fast as it can, and the GraphQL quota is shared. Poll the REST check-runs (`gh api repos/<owner>/<repo>/commits/<sha>/check-runs`) at 60 seconds or longer, with a `sleep` inside a command run with `run_in_background`.';
+
+const TOO_DEEP =
+  'A command nested more than 8 shells deep inside a loop cannot be checked for a poll, so it is denied.';
 
 const BACKGROUND =
   'Run long waits with `run_in_background` on the Bash tool (or with the Monitor tool) so the user can talk to the session; the completion notification wakes you.';
@@ -209,21 +216,28 @@ function loopWord(words) {
 // nested shells, `eval`, `$(...)` and heredocs included, so an enclosing loop learns what its body
 // runs.
 function judge(command, inLoop = false, depth = 0, parent = { poll: false }) {
-  if (depth > 8) return null;
+  if (depth > 8) return inLoop ? TOO_DEEP : null;
   // One frame per open loop. Only `while` and `until` loops are polled open-endedly: a `for` loop
-  // runs a fixed list, and `while read` (or a loop fed from a file) walks one, so those are
-  // bounded and may call gh without a sleep. A sleep in any loop is denied on its own, so a
-  // `while` or `until` frame that closes with `poll` set has no sleep.
+  // runs a fixed list, and `while read` walks one, so those are bounded and may call gh without a
+  // sleep. A `while read` fed by a pipe from `yes` is endless, so it stays open. A sleep in any
+  // loop is denied on its own, so a `while` or `until` frame that closes with `poll` set has no
+  // sleep.
   const loops = [];
+  let prev = null;
   for (const seg of parseCommands(command)) {
     const step = loopStep(seg.words);
     if (step > 0) {
       const kind = loopWord(seg.words);
+      const endless =
+        prev?.pipeTo === seg && basename(prev.words[0] ?? '') === 'yes';
       loops.push({
         poll: false,
-        open: (kind === 'while' || kind === 'until') && !readsList(seg.words),
+        open:
+          (kind === 'while' || kind === 'until') &&
+          (!readsList(seg.words) || endless),
       });
     }
+    prev = seg;
     const here = { poll: false };
     // The loop's own condition (`while sleep 5`) runs on every pass, so it counts as inside.
     const reason = judgeSegment(seg, inLoop || loops.length > 0, depth, here);
@@ -235,10 +249,9 @@ function judge(command, inLoop = false, depth = 0, parent = { poll: false }) {
     }
     if (step < 0 && loops.length) {
       const l = loops.pop();
-      // A loop fed from a file (`done < list`) is bounded, and one sent to the background with `&`
-      // returns at once.
-      const fed = seg.redirects.some((r) => r.op.startsWith('<'));
-      if (l.open && l.poll && !fed && !seg.background) return POLL_LOOP;
+      // A redirect on `done` or a trailing `&` does not make an open loop bounded: it still polls
+      // as fast as it can and spends the shared quota.
+      if (l.open && l.poll) return POLL_LOOP;
     }
   }
   return null;

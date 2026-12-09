@@ -42,7 +42,8 @@ import {
   classifyPollError,
   clampToHeartbeat,
   MAX_FAILURES,
-  MAX_RATE_WAITS,
+  MAX_RATE_LIMITED_MS,
+  positiveOr,
   mentionsRateLimit,
   nextPollState,
   describeBackoff,
@@ -70,7 +71,8 @@ const flag = (name, dflt) => {
 };
 const repo = flag('repo');
 const stall = Number(flag('stall', 30));
-const heartbeat = Number(flag('heartbeat', 150));
+// A missing or bad value falls back to the default: NaN here would make every poll run back to back.
+const heartbeat = positiveOr(flag('heartbeat'), 150);
 const interval = Number(flag('interval', 120)) * 1000;
 
 // The lean list comes from REST (`gh api`, with {owner}/{repo} filled in by gh), which spends the
@@ -294,7 +296,7 @@ for (;;) {
     if (found.kind === 'rate-limit' && !state.exit) {
       const wait = backoffMs(found.resetSec, Date.now(), { floorMs: interval });
       process.stderr.write(
-        `${describeBackoff(wait, found.resetSec !== null)} (wait ${state.waits} of ${MAX_RATE_WAITS})\n`,
+        `${describeBackoff(wait, found.resetSec !== null)} (rate-limited poll ${state.waits} running)\n`,
       );
       waitMs = wait.ms;
     }
@@ -307,7 +309,7 @@ for (;;) {
     else if (state.exit === 'rate-limit')
       report(
         'error',
-        `GitHub still rate-limited after ${MAX_RATE_WAITS} waits running; giving up`,
+        `GitHub still rate-limited after ${Math.round(MAX_RATE_LIMITED_MS / 3_600_000)} hours of waiting; giving up`,
       );
   }
   if (!exiting && Date.now() + interval > until)

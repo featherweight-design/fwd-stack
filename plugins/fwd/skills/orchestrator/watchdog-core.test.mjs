@@ -14,7 +14,8 @@ import {
   clampToHeartbeat,
   hasSecondaryLimit,
   MAX_FAILURES,
-  MAX_RATE_WAITS,
+  MAX_RATE_LIMITED_MS,
+  positiveOr,
   mentionsRateLimit,
   nextPollState,
   rateLimitReset,
@@ -723,43 +724,77 @@ test('classifyPollError: a rate limit needs an exhausted bucket or secondary wor
   assert.equal(classifyPollError('', undefined).kind, 'failure');
 });
 
-test('nextPollState: a rate limit counts a wait, never a failure, and ends at the ceiling', () => {
-  assert.equal(MAX_RATE_WAITS, 12);
-  let st = { waits: 0, failures: 3 };
-  for (let i = 1; i < MAX_RATE_WAITS; i++) {
-    st = nextPollState(st, 'rate-limit');
-    assert.deepEqual(st, { waits: i, failures: 3, exit: null });
-  }
-  st = nextPollState(st, 'rate-limit');
-  assert.equal(st.waits, MAX_RATE_WAITS);
+test('nextPollState: a rate limit counts a wait, never a failure, and ends after three hours', () => {
+  assert.equal(MAX_RATE_LIMITED_MS, 3 * 60 * 60_000);
+  const t0 = 1_000_000;
+  let st = nextPollState({ waits: 0, failures: 3 }, 'rate-limit', t0);
+  assert.deepEqual(st, { waits: 1, failures: 3, since: t0, exit: null });
+  // 65-minute waits: the second and third polls are inside the window, the fourth is not
+  st = nextPollState(st, 'rate-limit', t0 + 65 * 60_000);
+  st = nextPollState(st, 'rate-limit', t0 + 130 * 60_000);
+  assert.deepEqual([st.waits, st.since, st.exit], [3, t0, null]);
+  st = nextPollState(st, 'rate-limit', t0 + 195 * 60_000);
   assert.equal(st.exit, 'rate-limit');
   assert.equal(st.failures, 3);
+  // the cutoff is exact
+  assert.equal(
+    nextPollState({ since: t0 }, 'rate-limit', t0 + MAX_RATE_LIMITED_MS - 1)
+      .exit,
+    null,
+  );
+  assert.equal(
+    nextPollState({ since: t0 }, 'rate-limit', t0 + MAX_RATE_LIMITED_MS).exit,
+    'rate-limit',
+  );
 });
 
-test('nextPollState: a successful poll resets both counters', () => {
-  assert.deepEqual(nextPollState({ waits: 11, failures: 4 }, 'ok'), {
-    waits: 0,
+test('nextPollState: a successful poll resets the counters and the clock', () => {
+  assert.deepEqual(
+    nextPollState({ waits: 11, failures: 4, since: 5 }, 'ok', 99),
+    { waits: 0, failures: 0, since: null, exit: null },
+  );
+  // so a limit that lifts and returns starts its three hours over
+  const t0 = 1_000_000;
+  let st = nextPollState({}, 'rate-limit', t0);
+  st = nextPollState(st, 'ok', t0 + 2 * 3_600_000);
+  st = nextPollState(st, 'rate-limit', t0 + 4 * 3_600_000);
+  assert.deepEqual(st, {
+    waits: 1,
     failures: 0,
+    since: t0 + 4 * 3_600_000,
     exit: null,
   });
-  // so a limit that lifts and returns starts its count over
-  let st = { waits: 0, failures: 0 };
-  for (let i = 0; i < MAX_RATE_WAITS - 1; i++)
-    st = nextPollState(st, 'rate-limit');
-  st = nextPollState(st, 'ok');
-  st = nextPollState(st, 'rate-limit');
-  assert.deepEqual(st, { waits: 1, failures: 0, exit: null });
 });
 
 test('nextPollState: failures end the run at five, and break a run of waits', () => {
   let st = { waits: 0, failures: 0 };
   for (let i = 1; i < MAX_FAILURES; i++) {
-    st = nextPollState(st, 'failure');
-    assert.deepEqual(st, { waits: 0, failures: i, exit: null });
+    st = nextPollState(st, 'failure', 1);
+    assert.deepEqual(st, { waits: 0, failures: i, since: null, exit: null });
   }
-  assert.equal(nextPollState(st, 'failure').exit, 'failure');
-  // a failure between limits makes the waits start over: only consecutive waits count
-  assert.equal(nextPollState({ waits: 8, failures: 0 }, 'failure').waits, 0);
+  assert.equal(nextPollState(st, 'failure', 1).exit, 'failure');
+  // a failure between limits ends the run of waits: only consecutive ones count
+  const broken = nextPollState({ waits: 8, since: 1 }, 'failure', 2);
+  assert.deepEqual([broken.waits, broken.since], [0, null]);
+});
+
+test('positiveOr keeps a positive finite number and falls back otherwise', () => {
+  assert.equal(positiveOr('90', 150), 90);
+  assert.equal(positiveOr(45, 150), 45);
+  assert.equal(positiveOr('0.5', 150), 0.5);
+  for (const bad of [
+    undefined,
+    null,
+    '',
+    'soon',
+    NaN,
+    Infinity,
+    '0',
+    0,
+    '-5',
+    -5,
+  ])
+    assert.equal(positiveOr(bad, 150), 150, String(bad));
 });
 
 test('clampToHeartbeat cuts a wait to the time left, and never goes negative', () => {
@@ -771,6 +806,9 @@ test('clampToHeartbeat cuts a wait to the time left, and never goes negative', (
   );
   assert.equal(clampToHeartbeat(120_000, now, now), 0);
   assert.equal(clampToHeartbeat(120_000, now, now - 5_000), 0);
+  // a heartbeat that is not a finite time cannot clamp: the wait stands
+  for (const bad of [NaN, undefined, Infinity])
+    assert.equal(clampToHeartbeat(120_000, now, bad), 120_000, String(bad));
 });
 
 test('rateLimitReset is the latest reset among the exhausted polled buckets', () => {
