@@ -21,6 +21,6 @@
     "@fwd-stack/prettier-config": "workspace:*",
     "eslint": "^9.39.5",
     "prettier": "3.10.3",
-    "typescript": "^5.9.0"
+    "typescript": "^7.1.2"
   }
 }
