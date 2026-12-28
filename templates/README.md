@@ -10,6 +10,7 @@ every `<placeholder>`, then delete the header comment.
 | `fwd/run-project.md`           | `.claude/fwd/run-project.md`         | run-project                                                |
 | `fwd/feature-acceptance.md`    | `.claude/fwd/feature-acceptance.md`  | feature-acceptance (stops without it)                      |
 | `boards/priorities.md`         | `boards/priorities.md`               | run-project, orchestrator                                  |
+| `sentry-check.yml`             | `.github/workflows/sentry-check.yml` | GitHub Actions (the daily Sentry check)                    |
 | `agent-docs.md`                | append to `CLAUDE.md` or `AGENTS.md` | run-project section 4 (subagent grant)                     |
 | `CLAUDE.user.md`               | append to `~/.claude/CLAUDE.md`      | every session (points at pr-review)                        |
 | `optional/copy-review.md`      | `.claude/fwd/copy-review.md`         | copy-review                                                |

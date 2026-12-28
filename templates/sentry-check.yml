@@ -1,0 +1,21 @@
+# Copy to .github/workflows/sentry-check.yml, then replace the <placeholders> and delete this line.
+name: Sentry check
+
+on:
+  schedule:
+    - cron: '23 13 * * *' # daily, 13:23 UTC
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  sentry:
+    permissions:
+      contents: read
+      issues: write
+    uses: featherweight-design/fwd-stack/.github/workflows/sentry-check.yml@main
+    with:
+      org: <sentry-org-slug>
+      projects: <project-slug> <project-slug>
+    secrets:
+      sentry-token: ${{ secrets.SENTRY_READ_TOKEN }}
