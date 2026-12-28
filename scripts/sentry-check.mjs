@@ -118,61 +118,53 @@ export function report({ results, environment, runUrl }) {
 
 /**
  * One open issue while there are errors. The body is rewritten every day; a comment, which is what
- * notifies people, is added only for errors the last body did not list.
+ * notifies people, is added only for errors the last body did not list. The calls are REST, because
+ * `gh issue comment` and `gh issue close` fail in a repo that has had a classic project.
  */
 export function syncIssue({ results, body, gh }) {
+  const issues = 'repos/{owner}/{repo}/issues';
+  const send = (method, path, fields) =>
+    gh([
+      'api',
+      '-X',
+      method,
+      path,
+      ...Object.entries(fields).flatMap(([key, value]) => [
+        '-f',
+        `${key}=${value}`,
+      ]),
+    ]);
   const errors = results.flatMap((r) => r.errors);
   const [open] = JSON.parse(
-    gh([
-      'issue',
-      'list',
-      '--label',
-      LABEL,
-      '--state',
-      'open',
-      '--limit',
-      '1',
-      '--json',
-      'number,body',
-    ]),
+    send('GET', issues, { labels: LABEL, state: 'open', per_page: 1 }),
   );
   if (!errors.length) {
     if (!open) return 'no errors';
-    gh([
-      'issue',
-      'close',
-      String(open.number),
-      '--comment',
-      'No unresolved errors in the last 24 hours.',
-    ]);
+    send('POST', `${issues}/${open.number}/comments`, {
+      body: 'No unresolved errors in the last 24 hours.',
+    });
+    send('PATCH', `${issues}/${open.number}`, { state: 'closed' });
     return `no errors, closed #${open.number}`;
   }
   if (!open) {
     gh(['label', 'create', LABEL, '--color', 'B60205', '--force']);
-    const url = gh([
-      'issue',
-      'create',
-      '--label',
-      LABEL,
-      '--title',
-      'Sentry: errors in the last 24 hours',
-      '--body',
-      body,
-    ]);
-    return `opened ${url.trim()}`;
+    const { number } = JSON.parse(
+      send('POST', issues, {
+        title: 'Sentry: errors in the last 24 hours',
+        'labels[]': LABEL,
+        body,
+      }),
+    );
+    return `opened #${number}`;
   }
   // The comment goes first: if it fails, the old body stays and the next run finds the same errors
   // unseen. The other way round the notification would be lost.
   const unseen = errors.filter((e) => !open.body.includes(`${link(e)} `));
   if (unseen.length)
-    gh([
-      'issue',
-      'comment',
-      String(open.number),
-      '--body',
-      `Not on the last list: ${unseen.map(link).join(', ')}`,
-    ]);
-  gh(['issue', 'edit', String(open.number), '--body', body]);
+    send('POST', `${issues}/${open.number}/comments`, {
+      body: `Not on the last list: ${unseen.map(link).join(', ')}`,
+    });
+  send('PATCH', `${issues}/${open.number}`, { body });
   return `updated #${open.number}, ${unseen.length} not on the last list`;
 }
 

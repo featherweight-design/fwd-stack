@@ -38,30 +38,43 @@ const sentry = (issues, { seen = [], more = false, broken } = {}) => {
     });
   };
 };
-// A gh holding at most one open issue, recording every write.
+// A gh holding at most one open issue, recording every write as "METHOD path" with its fields.
 const github = (open) => {
   const writes = [];
   const gh = (args) => {
-    if (args[1] === 'list') return JSON.stringify(open ? [open] : []);
-    writes.push(args);
-    return args[1] === 'create' ? 'https://github.com/acme/app/issues/7\n' : '';
+    if (args[0] === 'label') {
+      writes.push({ call: 'label create' });
+      return '';
+    }
+    const [, , method, path, ...rest] = args;
+    if (method === 'GET') return JSON.stringify(open ? [open] : []);
+    const fields = Object.fromEntries(
+      rest
+        .filter((arg) => arg !== '-f')
+        .map((arg) => [
+          arg.slice(0, arg.indexOf('=')),
+          arg.slice(arg.indexOf('=') + 1),
+        ]),
+    );
+    writes.push({
+      call: `${method} ${path.replace('repos/{owner}/{repo}/', '')}`,
+      fields,
+    });
+    return JSON.stringify({ number: 7 });
   };
-  return {
-    gh,
-    writes,
-    verbs: () => writes.map((a) => a.slice(0, 2).join(' ')),
-  };
+  return { gh, writes, calls: () => writes.map((w) => w.call) };
 };
 
 test('errors with no open issue open one, with no error text in it', async () => {
-  const { gh, writes, verbs } = github();
+  const { gh, writes, calls } = github();
   const { body } = await run({
     env: ENV,
     gh,
     fetchImpl: sentry({ web: [error('WEB-1')], api: [] }),
   });
-  assert.deepEqual(verbs(), ['label create', 'issue create']);
-  assert.equal(writes[1].at(-1), body);
+  assert.deepEqual(calls(), ['label create', 'POST issues']);
+  assert.equal(writes[1].fields.body, body);
+  assert.equal(writes[1].fields['labels[]'], 'sentry:daily');
   assert.ok(body.includes(`| ${row('WEB-1')} | \`TypeError\` | new | 3 |`));
   assert.ok(body.includes('No errors: api.'));
   assert.doesNotMatch(body, /select|example\.com|842c2e75/);
@@ -107,7 +120,7 @@ test('an open issue is rewritten, and only an error it did not list gets a comme
     gh: again.gh,
     fetchImpl: sentry({ web: [error('WEB-1')], api: [] }),
   });
-  assert.deepEqual(again.verbs(), ['issue edit']);
+  assert.deepEqual(again.calls(), ['PATCH issues/7']);
 
   // WEB-12 starts with a listed id.
   const more = github(open);
@@ -119,9 +132,9 @@ test('an open issue is rewritten, and only an error it did not list gets a comme
       api: [error('API-2')],
     }),
   });
-  assert.deepEqual(more.verbs(), ['issue comment', 'issue edit']);
+  assert.deepEqual(more.calls(), ['POST issues/7/comments', 'PATCH issues/7']);
   assert.equal(
-    more.writes[0].at(-1),
+    more.writes[0].fields.body,
     `Not on the last list: ${row('WEB-12')}, ${row('API-2')}`,
   );
 });
@@ -130,10 +143,14 @@ test('a day with no errors closes the open issue, and does nothing without one',
   const fetchImpl = sentry({ web: [], api: [] });
   const listed = github({ number: 7, body: '' });
   await run({ env: ENV, gh: listed.gh, fetchImpl });
-  assert.deepEqual(listed.verbs(), ['issue close']);
+  assert.deepEqual(listed.calls(), [
+    'POST issues/7/comments',
+    'PATCH issues/7',
+  ]);
+  assert.equal(listed.writes[1].fields.state, 'closed');
   const none = github();
   await run({ env: ENV, gh: none.gh, fetchImpl });
-  assert.deepEqual(none.verbs(), []);
+  assert.deepEqual(none.calls(), []);
 });
 
 test('a comment that fails leaves the old list, so the next run tries again', async () => {
@@ -142,14 +159,14 @@ test('a comment that fails leaves the old list, so the next run tries again', as
     run({
       env: ENV,
       gh: (args) => {
-        if (args[1] === 'comment') throw new Error('502');
+        if (args[3]?.endsWith('/comments')) throw new Error('502');
         return open.gh(args);
       },
       fetchImpl: sentry({ web: [error('WEB-1')], api: [] }),
     }),
     /502/,
   );
-  assert.deepEqual(open.verbs(), []);
+  assert.deepEqual(open.calls(), []);
 });
 
 test('a project with more errors than fit says so', async () => {
