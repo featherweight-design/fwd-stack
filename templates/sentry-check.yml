@@ -17,5 +17,6 @@ jobs:
     with:
       org: <sentry-org-slug>
       projects: <project-slug> <project-slug>
+      assignee: <github-login>
     secrets:
       sentry-token: ${{ secrets.SENTRY_READ_TOKEN }}

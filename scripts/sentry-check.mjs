@@ -117,11 +117,12 @@ export function report({ results, environment, runUrl }) {
 }
 
 /**
- * One open issue while there are errors. The body is rewritten every day; a comment, which is what
- * notifies people, is added only for errors the last body did not list. The calls are REST, because
+ * One open issue while there are errors, assigned to `assignee` when there is one: GitHub mails an
+ * issue's assignee, and otherwise only people watching the repo. The body is rewritten every day; a
+ * comment, which is what notifies them, is added only for errors the last body did not list. The calls are REST, because
  * `gh issue comment` and `gh issue close` fail in a repo that has had a classic project.
  */
-export function syncIssue({ results, body, gh }) {
+export function syncIssue({ results, body, gh, assignee }) {
   const issues = 'repos/{owner}/{repo}/issues';
   const send = (method, path, fields) =>
     gh([
@@ -152,6 +153,7 @@ export function syncIssue({ results, body, gh }) {
       send('POST', issues, {
         title: 'Sentry: errors in the last 24 hours',
         'labels[]': LABEL,
+        ...(assignee ? { 'assignees[]': assignee } : {}),
         body,
       }),
     );
@@ -181,6 +183,9 @@ export async function run({ env, gh, fetchImpl }) {
     throw new Error('org must be a Sentry organization slug');
   if (!projects.length || projects.some((p) => !SLUG.test(p)))
     throw new Error('projects must be Sentry project slugs, space-separated');
+  const assignee = env.ISSUE_ASSIGNEE ?? '';
+  if (assignee && !SLUG.test(assignee))
+    throw new Error('assignee must be a GitHub login');
   const results = [];
   for (const project of projects)
     results.push(
@@ -193,7 +198,7 @@ export async function run({ env, gh, fetchImpl }) {
       }),
     );
   const body = report({ results, environment, runUrl: env.RUN_URL });
-  return { body, done: syncIssue({ results, body, gh }) };
+  return { body, done: syncIssue({ results, body, gh, assignee }) };
 }
 
 // realpath on both sides, so a symlinked path to the script still runs it rather than passing silently.

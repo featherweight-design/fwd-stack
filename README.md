@@ -213,13 +213,13 @@ Two ways to put it where the orchestrator looks:
 
 A reusable workflow reads the errors a project's Sentry projects saw in the last 24 hours. Copy
 [`templates/sentry-check.yml`](templates/sentry-check.yml) to `.github/workflows/sentry-check.yml`
-and fill in the org and project slugs. It runs daily at 13:23 UTC, or on demand from the Actions tab.
+and fill in the org and project slugs and your GitHub login. It runs daily at 13:23 UTC, or on demand from the Actions tab.
 
 It covers unresolved errors in the `production` environment (the `environment` input changes that)
 and keeps one issue in the project's repo, labelled `sentry:daily`:
 
-- opened on the first day with errors, and rewritten every day after;
-- commented on, which is what notifies people, only when an error was not on the last list;
+- opened on the first day with errors, assigned to the `assignee` input, and rewritten every day after;
+- commented on, which is what notifies the assignee and anyone watching the repo, only when an error was not on the last list;
 - closed after a day with no errors.
 
 The issue lists each error's Sentry id, class, state, count and link. It never holds a title or a

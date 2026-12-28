@@ -10,6 +10,7 @@
 #       with:
 #         org: my-org
 #         projects: my-app-web my-app-api
+#         assignee: my-github-login
 #       secrets:
 #         sentry-token: ${{ secrets.SENTRY_READ_TOKEN }}
 #
@@ -37,6 +38,10 @@ on:
         description: The Sentry environment to read.
         type: string
         default: production
+      assignee:
+        description: The GitHub login to assign the issue to. Without one, only people watching the repository are notified.
+        type: string
+        default: ''
       kit-ref:
         description: The fwd-stack ref to read the check from.
         type: string
@@ -78,6 +83,7 @@ jobs:
           SENTRY_ORG: ${{ inputs.org }}
           SENTRY_PROJECTS: ${{ inputs.projects }}
           SENTRY_ENVIRONMENT: ${{ inputs.environment }}
+          ISSUE_ASSIGNEE: ${{ inputs.assignee }}
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}

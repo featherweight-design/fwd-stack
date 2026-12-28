@@ -80,6 +80,20 @@ test('errors with no open issue open one, with no error text in it', async () =>
   assert.doesNotMatch(body, /select|example\.com|842c2e75/);
 });
 
+test('the issue is assigned to the assignee, and to nobody without one', async () => {
+  const fetchImpl = sentry({ web: [error('WEB-1')], api: [] });
+  const assigned = github();
+  await run({
+    env: { ...ENV, ISSUE_ASSIGNEE: 'octocat' },
+    gh: assigned.gh,
+    fetchImpl,
+  });
+  assert.equal(assigned.writes[1].fields['assignees[]'], 'octocat');
+  const none = github();
+  await run({ env: ENV, gh: none.gh, fetchImpl });
+  assert.ok(!('assignees[]' in none.writes[1].fields));
+});
+
 test('the read asks for unresolved production errors of the last day', async () => {
   const seen = [];
   await run({
