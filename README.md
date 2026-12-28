@@ -224,13 +224,16 @@ and keeps one issue in the project's repo, labelled `sentry:daily`:
 
 The issue lists each error's Sentry id, class, state, count and link. It never holds a title or a
 message, because those can carry queries, URLs or user data and the repo may be public. If Sentry
-cannot be read, or a slug is wrong, the run fails and the issue is left as it was.
+cannot be read, a slug is wrong, or a project has never had an event in that environment, the run
+fails and the issue is left as it was. Call it once per repo, with every project in one `projects`
+list: a second call would overwrite the first one's issue.
 
 The orchestrator finds it with `gh issue list --label sentry:daily`.
 
 **The token (owner).** In Sentry, create an internal integration with **Project: Read** and **Issue &
 Event: Read** and nothing else. Set its token as the `SENTRY_READ_TOKEN` Actions secret on the repo,
-or once on the organization. Do not reuse `SENTRY_AUTH_TOKEN`, which can write releases.
+or once on the organization (on GitHub's free plan an organization secret does not reach private
+repos). Do not reuse `SENTRY_AUTH_TOKEN`, which can write releases.
 
 Cost: under a minute of Actions time a day per project. GitHub turns off schedules in a public repo
 after 60 days without activity; turn it back on from the Actions tab.

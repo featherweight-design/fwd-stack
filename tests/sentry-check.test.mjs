@@ -21,25 +21,21 @@ const error = (shortId, over = {}) => ({
 });
 const row = (id) => `[${id}](https://acme.sentry.io/issues/${id})`;
 
-// `pages` maps a project slug to its pages of issues; a slug it lacks is a 404.
-const sentry = (pages, seen = []) => {
-  const json = (body, link) =>
-    new Response(JSON.stringify(body), { headers: link ? { link } : {} });
+// `issues` maps a project slug to its errors; a slug it lacks is a 404.
+const sentry = (issues, { seen = [], more = false, broken } = {}) => {
   return async (input) => {
     const url = new URL(input);
     seen.push(url);
-    const lookup = /^\/api\/0\/projects\/acme\/([^/]+)\/$/.exec(url.pathname);
-    if (lookup)
-      return pages[lookup[1]]
-        ? json({ id: lookup[1] })
-        : new Response('', { status: 404 });
-    const page = Number(url.searchParams.get('cursor') ?? 0);
-    const list = pages[url.searchParams.get('project')];
-    url.searchParams.set('cursor', String(page + 1));
-    return json(
-      list[page] ?? [],
-      `<${url}>; rel="next"; results="${page + 1 < list.length}"; cursor="x"`,
-    );
+    if (broken?.test(url.pathname)) return new Response('', { status: 500 });
+    const [, project, rest] =
+      /^\/api\/0\/projects\/acme\/([^/]+)\/(.*)$/.exec(url.pathname) ?? [];
+    if (project && !issues[project]) return new Response('', { status: 404 });
+    if (rest === 'environments/')
+      return Response.json([{ name: 'production' }]);
+    if (project) return Response.json({ id: project });
+    return Response.json(issues[url.searchParams.get('project')], {
+      headers: { link: `<${url}>; rel="next"; results="${more}"; cursor="x"` },
+    });
   };
 };
 // A gh holding at most one open issue, recording every write.
@@ -62,7 +58,7 @@ test('errors with no open issue open one, with no error text in it', async () =>
   const { body } = await run({
     env: ENV,
     gh,
-    fetchImpl: sentry({ web: [[error('WEB-1')]], api: [[]] }),
+    fetchImpl: sentry({ web: [error('WEB-1')], api: [] }),
   });
   assert.deepEqual(verbs(), ['label create', 'issue create']);
   assert.equal(writes[1].at(-1), body);
@@ -76,7 +72,7 @@ test('the read asks for unresolved production errors of the last day', async () 
   await run({
     env: ENV,
     gh: github().gh,
-    fetchImpl: sentry({ web: [[]], api: [[]] }, seen),
+    fetchImpl: sentry({ web: [], api: [] }, { seen }),
   });
   const list = seen.find((url) => url.pathname.endsWith('/issues/'));
   assert.equal(list.searchParams.get('environment'), 'production');
@@ -93,12 +89,10 @@ test('a class that is not a plain name is left out', async () => {
     gh: github().gh,
     fetchImpl: sentry({
       web: [
-        [
-          error('WEB-1', { metadata: { type: 'user a@example.com' } }),
-          error('WEB-2', { metadata: { title: 'crawl.failed' } }),
-        ],
+        error('WEB-1', { metadata: { type: 'user a@example.com' } }),
+        error('WEB-2', { metadata: { title: 'crawl.failed' } }),
       ],
-      api: [[]],
+      api: [],
     }),
   });
   assert.doesNotMatch(body, /example\.com|crawl\.failed/);
@@ -111,29 +105,29 @@ test('an open issue is rewritten, and only an error it did not list gets a comme
   await run({
     env: ENV,
     gh: again.gh,
-    fetchImpl: sentry({ web: [[error('WEB-1')]], api: [[]] }),
+    fetchImpl: sentry({ web: [error('WEB-1')], api: [] }),
   });
   assert.deepEqual(again.verbs(), ['issue edit']);
 
-  // WEB-12 starts with a listed id, and API-2 is on the second page.
+  // WEB-12 starts with a listed id.
   const more = github(open);
   await run({
     env: ENV,
     gh: more.gh,
     fetchImpl: sentry({
-      web: [[error('WEB-1'), error('WEB-12')]],
-      api: [[], [error('API-2')]],
+      web: [error('WEB-1'), error('WEB-12')],
+      api: [error('API-2')],
     }),
   });
-  assert.deepEqual(more.verbs(), ['issue edit', 'issue comment']);
+  assert.deepEqual(more.verbs(), ['issue comment', 'issue edit']);
   assert.equal(
-    more.writes[1].at(-1),
-    `Not on yesterday's list: ${row('WEB-12')}, ${row('API-2')}`,
+    more.writes[0].at(-1),
+    `Not on the last list: ${row('WEB-12')}, ${row('API-2')}`,
   );
 });
 
 test('a day with no errors closes the open issue, and does nothing without one', async () => {
-  const fetchImpl = sentry({ web: [[]], api: [[]] });
+  const fetchImpl = sentry({ web: [], api: [] });
   const listed = github({ number: 7, body: '' });
   await run({ env: ENV, gh: listed.gh, fetchImpl });
   assert.deepEqual(listed.verbs(), ['issue close']);
@@ -142,22 +136,52 @@ test('a day with no errors closes the open issue, and does nothing without one',
   assert.deepEqual(none.verbs(), []);
 });
 
+test('a comment that fails leaves the old list, so the next run tries again', async () => {
+  const open = github({ number: 7, body: '' });
+  await assert.rejects(
+    run({
+      env: ENV,
+      gh: (args) => {
+        if (args[1] === 'comment') throw new Error('502');
+        return open.gh(args);
+      },
+      fetchImpl: sentry({ web: [error('WEB-1')], api: [] }),
+    }),
+    /502/,
+  );
+  assert.deepEqual(open.verbs(), []);
+});
+
+test('a project with more errors than fit says so', async () => {
+  const errors = { web: [error('WEB-1')], api: [] };
+  const body = async (more) =>
+    (
+      await run({
+        env: ENV,
+        gh: github().gh,
+        fetchImpl: sentry(errors, { more }),
+      })
+    ).body;
+  assert.match(await body(true), /Sentry has more/);
+  assert.doesNotMatch(await body(false), /Sentry has more/);
+});
+
 test('a failed read or a bad setting throws and leaves GitHub alone', async () => {
+  const both = { web: [], api: [] };
   const cases = [
-    [{}, /404/], // api is not a project in this fake
-    [{ SENTRY_TOKEN: '' }, /no Sentry token/],
-    [{ SENTRY_PROJECTS: ' ' }, /projects must be/],
-    [{ SENTRY_PROJECTS: 'web ../x' }, /projects must be/],
-    [{ SENTRY_ORG: 'evil.com/' }, /org must be/],
+    [{}, sentry({ web: [] }), /404/], // api is not a project in this fake
+    [{}, sentry(both, { broken: /\/issues\/$/ }), /500/],
+    [{}, sentry(both, { broken: /\/environments\/$/ }), /500/],
+    [{ SENTRY_ENVIRONMENT: 'prod' }, sentry(both), /never had an event/],
+    [{ SENTRY_TOKEN: '' }, sentry(both), /no Sentry token/],
+    [{ SENTRY_PROJECTS: ' ' }, sentry(both), /projects must be/],
+    [{ SENTRY_PROJECTS: 'web ../x' }, sentry(both), /projects must be/],
+    [{ SENTRY_ORG: 'evil.com/' }, sentry(both), /org must be/],
   ];
-  for (const [over, message] of cases) {
+  for (const [over, fetchImpl, message] of cases) {
     const { gh, writes } = github({ number: 7, body: '' });
     await assert.rejects(
-      run({
-        env: { ...ENV, ...over },
-        gh,
-        fetchImpl: sentry({ web: [[]] }),
-      }),
+      run({ env: { ...ENV, ...over }, gh, fetchImpl }),
       message,
     );
     assert.deepEqual(writes, []);

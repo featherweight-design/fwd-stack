@@ -17,7 +17,8 @@
 # `sentry:daily`, in the calling repository: opened when there are errors, rewritten each day,
 # commented on when an error was not on the last list, closed after a day with none. The issue holds
 # ids, classes, counts and links, never error text, so it is safe in a public repository. If Sentry
-# cannot be read the run fails and the issue is left alone.
+# cannot be read the run fails and the issue is left alone. Call it once per repository: a second call
+# would share the issue.
 # The logic is scripts/sentry-check.mjs, read from kit-ref.
 name: Sentry check
 

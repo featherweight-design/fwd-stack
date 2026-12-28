@@ -13,6 +13,8 @@ import { fileURLToPath } from 'node:url';
 
 const API = 'https://sentry.io/api/0';
 const LABEL = 'sentry:daily';
+// Rows listed per project. GitHub refuses an issue body over 65,536 characters; a row is about 120.
+const MAX_ROWS = 50;
 const SLUG = /^[a-z0-9_-]+$/i;
 
 const read = async (url, { token, fetchImpl }) => {
@@ -23,30 +25,12 @@ const read = async (url, { token, fetchImpl }) => {
   });
   if (!res.ok)
     throw new Error(
-      `Sentry answered ${res.status} for ${new URL(url).pathname}. A 401 or 403 means the token is wrong or lacks project:read and event:read; a 404 means the org, project or environment name is wrong.`,
+      `Sentry answered ${res.status} for ${new URL(url).pathname}. A 401 or 403 means the token is wrong or lacks project:read and event:read; a 404 means the org or project slug is wrong.`,
     );
   return res;
 };
 
-// Every page of a list, following the Link header's next cursor while it has results.
-const readAll = async (url, options) => {
-  const out = [];
-  let next = url;
-  for (let page = 0; next; page++) {
-    if (page >= 20) throw new Error('a Sentry list did not end after 20 pages');
-    const res = await read(next, options);
-    out.push(...(await res.json()));
-    next =
-      /<([^>]+)>;\s*rel="next";\s*results="true"/.exec(
-        res.headers.get('link') ?? '',
-      )?.[1] ?? null;
-    if (next && new URL(next).origin !== new URL(API).origin)
-      throw new Error('Sentry named a next page on another host');
-  }
-  return out;
-};
-
-/** The unresolved errors one project saw in the last 24 hours, most frequent first. */
+/** The unresolved errors one project saw in the last 24 hours, most frequent first, and whether there are more than MAX_ROWS. */
 export async function readErrors({
   org,
   project,
@@ -55,23 +39,34 @@ export async function readErrors({
   fetchImpl = fetch,
 }) {
   const options = { token, fetchImpl };
-  // Looked up first: a misspelt project must fail here rather than read as a project with no errors.
-  const { id } = await (
-    await read(`${API}/projects/${org}/${project}/`, options)
+  // Looked up first: a misspelt project, or an environment this project has never reported to, must
+  // fail here rather than read as no errors. The issues endpoint checks an environment name against
+  // the whole organization, so it would answer an empty list.
+  const home = `${API}/projects/${org}/${project}/`;
+  const { id } = await (await read(home, options)).json();
+  const environments = await (
+    await read(`${home}environments/?visibility=all`, options)
   ).json();
+  if (!environments.some((e) => e.name === environment))
+    throw new Error(
+      `Sentry project ${project} has never had an event in the ${environment} environment: check the environment input, or add the project after its first event`,
+    );
   const query = new URLSearchParams({
     project: id,
     environment,
     query: 'is:unresolved issue.category:error',
     statsPeriod: '24h',
     sort: 'freq',
-    limit: '100',
+    limit: String(MAX_ROWS),
   });
-  const issues = await readAll(
+  const res = await read(
     `${API}/organizations/${org}/issues/?${query}`,
     options,
   );
-  return issues.map((issue) => {
+  const more = /rel="next";\s*results="true"/.test(
+    res.headers.get('link') ?? '',
+  );
+  const errors = (await res.json()).map((issue) => {
     if (!SLUG.test(issue.shortId ?? ''))
       throw new Error('Sentry returned an issue without a usable id');
     const type = issue.metadata?.type;
@@ -88,6 +83,7 @@ export async function readErrors({
       count: Number(issue.count),
     };
   });
+  return { project, errors, more };
 }
 
 const link = ({ id, url }) => `[${id}](${url})`;
@@ -98,7 +94,7 @@ export function report({ results, environment, runUrl }) {
   const clean = results.filter((r) => !r.errors.length).map((r) => r.project);
   return [
     `Unresolved \`${environment}\` errors seen in the last 24 hours. Rewritten by [the daily check](${runUrl}).`,
-    ...failing.map(({ project, errors }) =>
+    ...failing.map(({ project, errors, more }) =>
       [
         `### ${project}`,
         '',
@@ -107,6 +103,12 @@ export function report({ results, environment, runUrl }) {
         ...errors.map(
           (e) => `| ${link(e)} | \`${e.type}\` | ${e.state} | ${e.count} |`,
         ),
+        ...(more
+          ? [
+              '',
+              `Only the ${MAX_ROWS} most frequent are listed; Sentry has more.`,
+            ]
+          : []),
       ].join('\n'),
     ),
     ...(clean.length ? [`No errors: ${clean.join(', ')}.`] : []),
@@ -116,7 +118,7 @@ export function report({ results, environment, runUrl }) {
 
 /**
  * One open issue while there are errors. The body is rewritten every day; a comment, which is what
- * notifies people, is added only for errors yesterday's body did not list.
+ * notifies people, is added only for errors the last body did not list.
  */
 export function syncIssue({ results, body, gh }) {
   const errors = results.flatMap((r) => r.errors);
@@ -159,7 +161,8 @@ export function syncIssue({ results, body, gh }) {
     ]);
     return `opened ${url.trim()}`;
   }
-  gh(['issue', 'edit', String(open.number), '--body', body]);
+  // The comment goes first: if it fails, the old body stays and the next run finds the same errors
+  // unseen. The other way round the notification would be lost.
   const unseen = errors.filter((e) => !open.body.includes(`${link(e)} `));
   if (unseen.length)
     gh([
@@ -167,8 +170,9 @@ export function syncIssue({ results, body, gh }) {
       'comment',
       String(open.number),
       '--body',
-      `Not on yesterday's list: ${unseen.map(link).join(', ')}`,
+      `Not on the last list: ${unseen.map(link).join(', ')}`,
     ]);
+  gh(['issue', 'edit', String(open.number), '--body', body]);
   return `updated #${open.number}, ${unseen.length} not on the last list`;
 }
 
@@ -187,16 +191,15 @@ export async function run({ env, gh, fetchImpl }) {
     throw new Error('projects must be Sentry project slugs, space-separated');
   const results = [];
   for (const project of projects)
-    results.push({
-      project,
-      errors: await readErrors({
+    results.push(
+      await readErrors({
         org,
         project,
         environment,
         token: env.SENTRY_TOKEN,
         fetchImpl,
       }),
-    });
+    );
   const body = report({ results, environment, runUrl: env.RUN_URL });
   return { body, done: syncIssue({ results, body, gh }) };
 }
