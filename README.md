@@ -9,17 +9,18 @@ The design and the reasoning behind it are in the
 
 ## What is here
 
-| Path                             | What it is                                                                                                                  |
-| -------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| `packages/tsconfig`              | `base`, `strictest`, `nextjs` and `node` TypeScript configs                                                                 |
-| `packages/eslint-config`         | `base`, `node` and `next` ESLint flat configs                                                                               |
-| `packages/prettier-config`       | The shared Prettier config                                                                                                  |
-| `packages/commitlint-config`     | Conventional commits with the shared type list                                                                              |
-| `.github/workflows/node-ci.yml`  | Reusable CI gate: install, then typecheck, lint, test and build; opt-in selected tests with a nightly full run              |
-| `.github/workflows/baseline.yml` | Reusable check of a project's versions against `baseline.json`; warns by default                                            |
-| `baseline.json`                  | The majors every project is held to (Node, pnpm, Next, React, Zod, Vitest, Sentry, Drizzle …), plus a Node security minimum |
-| `plugins/fwd`                    | Claude Code plugin: the shared agent skills and their guard hooks                                                           |
-| `tests/`                         | Proves each config loads and enforces what it claims                                                                        |
+| Path                                 | What it is                                                                                                                  |
+| ------------------------------------ | --------------------------------------------------------------------------------------------------------------------------- |
+| `packages/tsconfig`                  | `base`, `strictest`, `nextjs` and `node` TypeScript configs                                                                 |
+| `packages/eslint-config`             | `base`, `node` and `next` ESLint flat configs                                                                               |
+| `packages/prettier-config`           | The shared Prettier config                                                                                                  |
+| `packages/commitlint-config`         | Conventional commits with the shared type list                                                                              |
+| `.github/workflows/node-ci.yml`      | Reusable CI gate: install, then typecheck, lint, test and build; opt-in selected tests with a nightly full run              |
+| `.github/workflows/baseline.yml`     | Reusable check of a project's versions against `baseline.json`; warns by default                                            |
+| `.github/workflows/sentry-check.yml` | Reusable daily check of a project's Sentry errors; keeps one issue in the project's repo                                    |
+| `baseline.json`                      | The majors every project is held to (Node, pnpm, Next, React, Zod, Vitest, Sentry, Drizzle …), plus a Node security minimum |
+| `plugins/fwd`                        | Claude Code plugin: the shared agent skills and their guard hooks                                                           |
+| `tests/`                             | Proves each config loads and enforces what it claims                                                                        |
 
 Planned, in order: the `stack` generator with opt-in capabilities, and a cross-project cost check.
 
@@ -41,7 +42,7 @@ In order. Starter files are in [`templates/`](templates/README.md).
    - Repo settings: squash merge only, delete head branches on merge, branch protection on `main` requiring the CI gate and a pull request, no auto-merge.
 5. **Infra**: hosting, database and monitoring defaults in [`infra-setup`](plugins/fwd/skills/infra-setup/SKILL.md).
 6. **Secret store**: names only in the repo; values in the host's environment settings, set by hand.
-7. **Monitoring**: the app's spec at `.claude/fwd/monitoring.json` ([`infra-setup`](plugins/fwd/skills/infra-setup/SKILL.md)).
+7. **Monitoring**: the app's spec at `.claude/fwd/monitoring.json` ([`infra-setup`](plugins/fwd/skills/infra-setup/SKILL.md)), and the [daily Sentry check](#the-daily-sentry-check).
 8. **Analytics**: the event registry and caps in [`analytics`](plugins/fwd/skills/analytics/SKILL.md).
 9. **Optional rule files** when the project needs them: `templates/optional/` holds starters for [`copy-review`](plugins/fwd/skills/copy-review/SKILL.md), [`readiness-review`](plugins/fwd/skills/readiness-review/SKILL.md), [`design-review`](plugins/fwd/skills/design-review/SKILL.md) and [`caching`](plugins/fwd/skills/caching/SKILL.md).
 
@@ -207,6 +208,35 @@ Two ways to put it where the orchestrator looks:
 
   The orchestrator then finds it with `gh issue list --label ci:nightly-red`. Close the issue in the
   PR that fixes the failure.
+
+### The daily Sentry check
+
+A reusable workflow reads the errors a project's Sentry projects saw in the last 24 hours. Copy
+[`templates/sentry-check.yml`](templates/sentry-check.yml) to `.github/workflows/sentry-check.yml`
+and fill in the org and project slugs and your GitHub login. It runs daily at 13:23 UTC, or on demand from the Actions tab.
+
+It covers unresolved errors in the `production` environment (the `environment` input changes that)
+and keeps one issue in the project's repo, labelled `sentry:daily`:
+
+- opened on the first day with errors, assigned to the `assignee` input, and rewritten every day after;
+- commented on, which is what notifies the assignee and anyone watching the repo, only when an error was not on the last list;
+- closed after a day with no errors.
+
+The issue lists each error's Sentry id, class, state, count and link. It never holds a title or a
+message, because those can carry queries, URLs or user data and the repo may be public. If Sentry
+cannot be read, a slug is wrong, or a project has never had an event in that environment, the run
+fails and the issue is left as it was. Call it once per repo, with every project in one `projects`
+list: a second call would overwrite the first one's issue.
+
+The orchestrator finds it with `gh issue list --label sentry:daily`.
+
+**The token (owner).** In Sentry, create an internal integration with **Project: Read** and **Issue &
+Event: Read** and nothing else. Set its token as the `SENTRY_READ_TOKEN` Actions secret on the repo,
+or once on the organization (on GitHub's free plan an organization secret does not reach private
+repos). Do not reuse `SENTRY_AUTH_TOKEN`, which can write releases.
+
+Cost: under a minute of Actions time a day per project. GitHub turns off schedules in a public repo
+after 60 days without activity; turn it back on from the Actions tab.
 
 ## The Claude Code plugin
 

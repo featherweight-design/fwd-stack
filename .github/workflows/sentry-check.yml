@@ -1,0 +1,90 @@
+# Reusable daily Sentry check for fwd-stack projects. A project calls it from its own scheduled
+# workflow (templates/sentry-check.yml is the file to copy):
+#
+#   jobs:
+#     sentry:
+#       permissions:
+#         contents: read
+#         issues: write
+#       uses: featherweight-design/fwd-stack/.github/workflows/sentry-check.yml@main
+#       with:
+#         org: my-org
+#         projects: my-app-web my-app-api
+#         assignee: my-github-login
+#       secrets:
+#         sentry-token: ${{ secrets.SENTRY_READ_TOKEN }}
+#
+# It reads the unresolved errors each project saw in the last 24 hours and keeps one issue, labelled
+# `sentry:daily`, in the calling repository: opened when there are errors, rewritten each day,
+# commented on when an error was not on the last list, closed after a day with none. The issue holds
+# ids, classes, counts and links, never error text, so it is safe in a public repository. If Sentry
+# cannot be read the run fails and the issue is left alone. Call it once per repository: a second call
+# would share the issue.
+# The logic is scripts/sentry-check.mjs, read from kit-ref.
+name: Sentry check
+
+on:
+  workflow_call:
+    inputs:
+      org:
+        description: The Sentry organization slug.
+        type: string
+        required: true
+      projects:
+        description: Space-separated Sentry project slugs to check.
+        type: string
+        required: true
+      environment:
+        description: The Sentry environment to read.
+        type: string
+        default: production
+      assignee:
+        description: The GitHub login to assign the issue to. Without one, only people watching the repository are notified.
+        type: string
+        default: ''
+      kit-ref:
+        description: The fwd-stack ref to read the check from.
+        type: string
+        default: main
+    secrets:
+      sentry-token:
+        description: A Sentry token with project:read and event:read, and nothing more.
+        required: true
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: sentry-check-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: featherweight-design/fwd-stack
+          ref: ${{ inputs.kit-ref }}
+          path: .fwd-kit
+          sparse-checkout: scripts/sentry-check.mjs
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Check Sentry
+        env:
+          SENTRY_TOKEN: ${{ secrets.sentry-token }}
+          SENTRY_ORG: ${{ inputs.org }}
+          SENTRY_PROJECTS: ${{ inputs.projects }}
+          SENTRY_ENVIRONMENT: ${{ inputs.environment }}
+          ISSUE_ASSIGNEE: ${{ inputs.assignee }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: node .fwd-kit/scripts/sentry-check.mjs
